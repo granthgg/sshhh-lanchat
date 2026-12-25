@@ -136,8 +136,9 @@ func Open(o Options) (*Transport, error) {
 }
 
 // Send transmits one frame to the room: over multicast on every send
-// interface, plus (if enabled) a directed-broadcast copy per subnet.
-func (t *Transport) Send(frame []byte) {
+// interface, plus (if enabled) a directed-broadcast copy per subnet. The error
+// is always nil: UDP can't tell whether anyone received it.
+func (t *Transport) Send(frame []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.send) == 0 {
@@ -156,6 +157,7 @@ func (t *Transport) Send(frame []byte) {
 			_, _ = t.pc.WriteTo(frame, nil, &net.UDPAddr{IP: net.IPv4bcast, Port: chatPort})
 		}
 	}
+	return nil
 }
 
 // Read blocks for the next datagram, copying it into buf.

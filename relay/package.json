@@ -1,0 +1,16 @@
+{
+  "name": "lanchat-relay",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare relay for lanchat internet rooms. Forwards encrypted frames, stores nothing.",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test --test-timeout=30000 --test-force-exit test/*.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}

@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/granthgg/sshhh-lanchat/internal/crypto"
+	"github.com/granthgg/sshhh-lanchat/internal/invite"
 	"github.com/granthgg/sshhh-lanchat/internal/proto"
+	"github.com/granthgg/sshhh-lanchat/internal/relay"
 	"github.com/granthgg/sshhh-lanchat/internal/roster"
 	"github.com/granthgg/sshhh-lanchat/internal/transport"
 	"github.com/granthgg/sshhh-lanchat/internal/ui"
@@ -28,9 +30,33 @@ import (
 
 var debugOn = os.Getenv("CHAT_DEBUG") != ""
 
+// Heartbeats in internet rooms. Every ping there counts toward the relay's
+// daily allowance, so they are slower than the LAN's 4s; the timeout still
+// allows for two lost pings in a row.
+const (
+	lanPingEvery  = 4 * time.Second
+	netPingEvery  = 30 * time.Second
+	netPresence   = 75 * time.Second
+	maxStaleNotes = 5 // stop repeating the wrong-clock notice after this many
+)
+
+// link carries sealed frames between us and the rest of the room. LAN rooms
+// use transport.Transport, internet rooms use relay.Client.
+type link interface {
+	Send(frame []byte) error
+	Read(buf []byte) (int, net.Addr, error)
+	Close() error
+}
+
 // Config is the fully-resolved set of options for one session. The caller is
 // responsible for sanitizing and defaulting fields (e.g. Nick) before Run.
 type Config struct {
+	// Invite, when set, opens an internet room through a relay. The LAN
+	// fields (Room, Passphrase, Iface, Broadcast, TTL) are then unused.
+	Invite *invite.Invite
+	// ShowInvite prints the invite link on the start screen (lanchat share).
+	ShowInvite bool
+
 	Room       string // channel name
 	Nick       string // display name (already sanitized/clamped)
 	Passphrase string // room passphrase; empty means an open room
@@ -43,8 +69,8 @@ type Config struct {
 	Bell       bool   // terminal bell on new messages — the Dock-badge/taskbar signal
 	Version    string // version string shown in the banner
 	// NoUpdateCheck disables the one-shot GitHub Releases lookup that
-	// notifies when a newer version exists. That request is the only
-	// internet traffic lanchat ever makes; air-gapped users set this.
+	// notifies when a newer version exists. In a LAN room that request is the
+	// only internet traffic lanchat makes; air-gapped users set this.
 	NoUpdateCheck bool
 }
 
@@ -58,70 +84,76 @@ type Client struct {
 	nickMu sync.RWMutex
 	nick   string
 
-	tr  *transport.Transport
+	tr  link
 	ui  *ui.UI
 	ros *roster.Roster
 	dd  *proto.Dedup
 	seq proto.SeqGen
 	snz *snoozer
 
-	aead crypto.AEAD
-	quit chan struct{}
-	done sync.Once
+	// Internet rooms only; nil on a LAN.
+	invite     *invite.Invite
+	guard      *proto.ReplayGuard
+	staleNoted map[string]bool // senders already reported; recvLoop only
+
+	aead      crypto.AEAD
+	pingEvery time.Duration
+	quit      chan struct{}
+	done      sync.Once
 
 	stealth   bool
 	broadcast bool
+	multicast bool // joined the LAN multicast group on some interface
 	bellOn    bool // mirrors the UI's bell gate, for /snooze feedback
 	version   string
 }
 
 // Run builds a session from cfg and blocks until the user quits, input ends,
 // or a shutdown signal arrives. It returns an error only for setup failures
-// (bad key, port in use); a live session always exits cleanly through the
-// same idempotent shutdown path.
+// (bad key, port in use, relay unreachable); a live session always exits
+// cleanly through the same idempotent shutdown path.
 func Run(cfg Config) error {
-	aead, err := crypto.New(cfg.Room, cfg.Passphrase)
-	if err != nil {
-		return fmt.Errorf("crypto init: %w", err)
-	}
-
-	tr, err := transport.Open(transport.Options{
-		Room:      cfg.Room,
-		Iface:     cfg.Iface,
-		Broadcast: cfg.Broadcast,
-		TTL:       cfg.TTL,
-	})
-	if err != nil {
-		return fmt.Errorf("%w\n(is another program using the port, or is the network down?)", err)
-	}
-
 	c := &Client{
-		id:   proto.NewInstanceID(),
-		nick: cfg.Nick,
-		room: cfg.Room,
-		tr:   tr,
-		ui: ui.New(ui.Options{
-			Prompt:   cfg.Prompt,
-			Color:    cfg.Color,
-			LogStyle: cfg.Stealth,
-			// Stealth never bells: a beep draws exactly the attention the
-			// mode exists to avoid.
-			Bell: cfg.Bell && !cfg.Stealth,
-		}),
-		ros:       roster.New(),
+		id:        proto.NewInstanceID(),
+		nick:      cfg.Nick,
+		room:      cfg.Room,
 		dd:        proto.NewDedup(),
 		snz:       newSnoozer(),
-		aead:      aead,
 		quit:      make(chan struct{}),
 		stealth:   cfg.Stealth,
 		broadcast: cfg.Broadcast,
 		bellOn:    cfg.Bell && !cfg.Stealth,
 		version:   cfg.Version,
 	}
+
+	// Connect before touching the terminal, so a failure prints normally.
+	var relayed *relay.Client
+	if cfg.Invite != nil {
+		var err error
+		if relayed, err = c.openInternet(cfg); err != nil {
+			return err
+		}
+	} else if err := c.openLAN(cfg); err != nil {
+		return err
+	}
+
+	c.ui = ui.New(ui.Options{
+		Prompt:   cfg.Prompt,
+		Color:    cfg.Color,
+		LogStyle: cfg.Stealth,
+		// Stealth never bells: a beep draws exactly the attention the
+		// mode exists to avoid.
+		Bell: cfg.Bell && !cfg.Stealth,
+	})
 	c.ui.Completer = c.completions
 
 	c.installSignals()
-	c.banner(cfg.Passphrase != "")
+	if relayed != nil {
+		c.internetBanner(cfg.ShowInvite)
+		relayed.Start(c.onRelayState)
+	} else {
+		c.banner(cfg.Passphrase != "")
+	}
 
 	go c.recvLoop()
 	go c.presenceLoop()
@@ -142,6 +174,67 @@ func Run(cfg Config) error {
 	return nil
 }
 
+// openLAN prepares c for a room on the local network.
+func (c *Client) openLAN(cfg Config) error {
+	aead, err := crypto.New(cfg.Room, cfg.Passphrase)
+	if err != nil {
+		return fmt.Errorf("crypto init: %w", err)
+	}
+	tr, err := transport.Open(transport.Options{
+		Room:      cfg.Room,
+		Iface:     cfg.Iface,
+		Broadcast: cfg.Broadcast,
+		TTL:       cfg.TTL,
+	})
+	if err != nil {
+		return fmt.Errorf("%w\n(is another program using the port, or is the network down?)", err)
+	}
+	c.aead, c.tr = aead, tr
+	c.multicast = tr.Joined() > 0
+	c.ros = roster.New()
+	c.pingEvery = lanPingEvery
+	return nil
+}
+
+// openInternet prepares c for a room behind a relay. The returned client is
+// connected but idle until its Start is called.
+func (c *Client) openInternet(cfg Config) (*relay.Client, error) {
+	key, err := cfg.Invite.Key()
+	if err != nil {
+		return nil, fmt.Errorf("crypto init: %w", err)
+	}
+	aead, err := crypto.NewAEAD(key)
+	if err != nil {
+		return nil, fmt.Errorf("crypto init: %w", err)
+	}
+	roomURL, err := cfg.Invite.RoomURL()
+	if err != nil {
+		return nil, fmt.Errorf("crypto init: %w", err)
+	}
+	rc, err := relay.Dial(roomURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s)", err, cfg.Invite.Host())
+	}
+	c.aead, c.tr = aead, rc
+	c.invite = cfg.Invite
+	c.guard = proto.NewReplayGuard()
+	c.staleNoted = make(map[string]bool)
+	c.ros = roster.NewTTL(netPresence)
+	c.pingEvery = netPingEvery
+	return rc, nil
+}
+
+// onRelayState reports a dropped or restored connection. Rejoining announces
+// us again and makes everyone answer, which refills both rosters.
+func (c *Client) onRelayState(online bool) {
+	if !online {
+		c.ui.System("connection lost, reconnecting…")
+		return
+	}
+	c.ui.System("back online")
+	c.send(proto.TypeJoin, "")
+}
+
 func (c *Client) currentNick() string {
 	c.nickMu.RLock()
 	defer c.nickMu.RUnlock()
@@ -156,7 +249,7 @@ func (c *Client) setNick(n string) {
 
 // commandNames are the canonical slash commands offered by Tab completion
 // (aliases like /exit and /names still work, they just aren't suggested).
-var commandNames = []string{"/boss", "/clear", "/help", "/me", "/nick", "/open", "/quit", "/snooze", "/who"}
+var commandNames = []string{"/boss", "/clear", "/help", "/invite", "/me", "/nick", "/open", "/quit", "/snooze", "/who"}
 
 // completions is the UI's Tab-completion source: slash commands at the start
 // of the line, and the nicknames currently in the room anywhere.
@@ -195,7 +288,7 @@ func (c *Client) handleLine(line string) bool {
 	}
 	text := clampBody(line)
 	c.ui.Chat(c.id, c.currentNick(), text, false, false) // echo locally, exactly what will be sent
-	c.send(proto.TypeMsg, text)
+	c.say(proto.TypeMsg, text)
 	return false
 }
 
@@ -232,13 +325,19 @@ func (c *Client) command(line string) (quit bool) {
 		}
 		text := clampBody(strings.TrimSpace(line[len("/me"):]))
 		c.ui.Action(c.id, c.currentNick(), text, false, false)
-		c.send(proto.TypeMe, text)
+		c.say(proto.TypeMe, text)
 	case "/who", "/names":
 		names := c.ros.List()
 		if len(names) == 0 {
 			c.ui.System("nobody else is here right now (just you)")
 		} else {
 			c.ui.System(fmt.Sprintf("here now (%d): %s", len(names), strings.Join(names, ", ")))
+		}
+	case "/invite":
+		if c.invite == nil {
+			c.ui.System("this is a LAN room, so there is no link. To chat over the internet, quit and run: lanchat share")
+		} else {
+			c.printInvite()
 		}
 	case "/clear":
 		c.ui.ClearScreen()
@@ -253,7 +352,7 @@ func (c *Client) command(line string) (quit bool) {
 	case "/snooze":
 		c.snoozeCmd(fields)
 	case "/help", "/?":
-		c.ui.System("commands: /who  /nick <name>  /me <action>  /snooze [time|off]  /open  /clear  /boss  /quit")
+		c.ui.System("commands: /who  /nick <name>  /me <action>  /snooze [time|off]  /open  /invite  /clear  /boss  /quit")
 		c.ui.System("keys: Tab completes names & commands (repeat to cycle) · Ctrl-B = instant hide · Ctrl-O = open last link")
 	default:
 		c.ui.System("unknown command " + fields[0] + " — try /help")
@@ -389,17 +488,61 @@ func (s *snoozer) remaining() time.Duration {
 
 // ---- networking loops ------------------------------------------------------
 
-func (c *Client) send(t, body string) {
+func (c *Client) send(t, body string) error {
 	m := proto.Msg{T: t, ID: c.id, N: c.currentNick(), S: c.seq.Next(), B: body}
+	if c.guard != nil {
+		m.TS = time.Now().UnixMilli()
+	}
 	raw, err := m.EncodeBounded(proto.MaxRawBytes)
 	if err != nil {
-		return
+		return err
 	}
 	frame, err := crypto.Seal(c.aead, raw)
 	if err != nil {
+		return err
+	}
+	return c.tr.Send(frame)
+}
+
+// say sends something the user typed, and tells them if it could not go out.
+func (c *Client) say(t, body string) {
+	if err := c.send(t, body); err != nil {
+		c.ui.System("not sent: " + err.Error())
+	}
+}
+
+// admit decides whether an authentic message is new enough to act on.
+func (c *Client) admit(m proto.Msg) bool {
+	if c.guard == nil {
+		return c.dd.FirstSeen(m.ID, m.S) // copies from multicast+broadcast / multiple interfaces
+	}
+	now := time.Now()
+	switch c.guard.Check(m, now) {
+	case proto.Fresh:
+		return true
+	case proto.Stale:
+		c.noteStale(m, now)
+	}
+	return false
+}
+
+// noteStale explains, once per sender, why their messages aren't showing. The
+// likely cause is a wrong clock, which would otherwise look like silence.
+func (c *Client) noteStale(m proto.Msg, now time.Time) {
+	if c.staleNoted[m.ID] || len(c.staleNoted) >= maxStaleNotes {
 		return
 	}
-	c.tr.Send(frame)
+	c.staleNoted[m.ID] = true
+	c.ui.System(fmt.Sprintf("ignoring a message from %s: its send time is %s off from this computer's clock. Check that both clocks are right.",
+		displayNick(m.N), formatDur(now.Sub(time.UnixMilli(m.TS)).Abs())))
+}
+
+// displayNick makes a nickname off the wire safe to print.
+func displayNick(n string) string {
+	if n = proto.Sanitize(n); n == "" {
+		return "?"
+	}
+	return n
 }
 
 func (c *Client) recvLoop() {
@@ -444,14 +587,11 @@ func (c *Client) recvLoop() {
 		if m.ID == "" || m.ID == c.id {
 			continue // ignore malformed and our own loopback echoes
 		}
-		if !c.dd.FirstSeen(m.ID, m.S) {
-			continue // duplicate from multicast+broadcast / multiple interfaces
+		if !c.admit(m) {
+			continue
 		}
 
-		m.N = proto.Sanitize(m.N)
-		if m.N == "" {
-			m.N = "?"
-		}
+		m.N = displayNick(m.N)
 		prev, isNew := c.ros.Seen(m.ID, m.N)
 		if m.T != proto.TypeLeave {
 			switch {
@@ -463,7 +603,7 @@ func (c *Client) recvLoop() {
 		}
 		if m.T == proto.TypeJoin {
 			// Answer a newcomer's join with one delayed ping so their roster
-			// (and /who) fills within ~½s instead of waiting for the next 4s
+			// (and /who) fills within ~½s instead of waiting for the next
 			// heartbeat. The jitter keeps a full room from replying at once.
 			c.pongSoon()
 		}
@@ -498,13 +638,18 @@ func (c *Client) pongSoon() {
 }
 
 func (c *Client) presenceLoop() {
-	t := time.NewTicker(4 * time.Second)
+	t := time.NewTicker(c.pingEvery)
 	defer t.Stop()
 	for {
 		select {
 		case <-c.quit:
 			return
 		case <-t.C:
+			// Alone in an internet room, there is nobody to tell. Staying
+			// quiet lets the relay sleep; anyone who joins is answered at once.
+			if c.invite != nil && len(c.ros.List()) == 0 {
+				continue
+			}
 			c.send(proto.TypePing, "")
 		}
 	}
@@ -583,25 +728,13 @@ func (c *Client) banner(private bool) {
 		if !private {
 			c.ui.System(`open room — anyone on this Wi-Fi can read it (-k "secret" makes it private)`)
 		}
-		if c.tr.Joined() == 0 && !c.broadcast {
+		if !c.multicast && !c.broadcast {
 			c.ui.System("warning: no multicast and -no-broadcast is set — you may not reach anyone")
 		}
 		return
 	}
 
-	s := style(c.ui.Interactive())
-	width := c.ui.Width() - 2
-	if width > 64 {
-		width = 64
-	}
-	if width < 24 {
-		width = 24
-	}
-	rule := s.dim(strings.Repeat("─", width))
-	row := func(label, text string) {
-		c.ui.Plain("  " + s.dim(fmt.Sprintf("%-5s", label)) + "  " + text)
-	}
-
+	s, rule, row := c.bannerParts()
 	c.ui.Plain("")
 	c.ui.Plain("  " + s.bold("lanchat "+c.version) + s.dim(" — ephemeral encrypted LAN chat"))
 	c.ui.Plain("  " + rule)
@@ -614,7 +747,7 @@ func (c *Client) banner(private bool) {
 	row("send", "type a message and press Enter — the room sees it live")
 	row("keys", "/help · /quit · Tab = complete · Ctrl-B = instant hide")
 	row("saved", "nothing — messages exist only while the window is open")
-	if c.tr.Joined() == 0 {
+	if !c.multicast {
 		if c.broadcast {
 			row("note", s.yellow("couldn't join multicast — using broadcast fallback"))
 		} else {
@@ -627,6 +760,56 @@ func (c *Client) banner(private bool) {
 	}
 	c.ui.Plain(s.dim("  waiting for messages…"))
 	c.ui.Plain("")
+}
+
+// bannerParts returns the pieces both start screens are built from: the style,
+// a horizontal rule sized to the window, and a labeled-row printer.
+func (c *Client) bannerParts() (s style, rule string, row func(label, text string)) {
+	s = style(c.ui.Interactive())
+	width := min(max(c.ui.Width()-2, 24), 64)
+	rule = s.dim(strings.Repeat("─", width))
+	row = func(label, text string) {
+		c.ui.Plain("  " + s.dim(fmt.Sprintf("%-5s", label)) + "  " + text)
+	}
+	return s, rule, row
+}
+
+// internetBanner is the start screen for a room behind a relay.
+func (c *Client) internetBanner(showInvite bool) {
+	if c.stealth {
+		c.ui.System(fmt.Sprintf("internet room as %q — type to chat, /invite for the link, /quit to leave", c.currentNick()))
+		if showInvite {
+			c.printInvite()
+		}
+		return
+	}
+
+	s, rule, row := c.bannerParts()
+	c.ui.Plain("")
+	c.ui.Plain("  " + s.bold("lanchat "+c.version) + s.dim(" — ephemeral encrypted internet chat"))
+	c.ui.Plain("  " + rule)
+	row("room", s.green("PRIVATE")+" — encrypted; only people with the link")
+	row("relay", c.invite.Host()+s.dim(" · can't read messages"))
+	row("you", fmt.Sprintf("%q · rename with /nick <name>", c.currentNick()))
+	row("send", "type a message and press Enter — the room sees it live")
+	row("keys", "/help · /invite · /quit · Ctrl-B = instant hide")
+	row("saved", "nothing — messages exist only while the window is open")
+	c.ui.Plain("  " + rule)
+	if showInvite {
+		c.ui.Plain(s.dim("  send this to the people you want here:"))
+		c.ui.Plain("")
+		c.printInvite()
+		c.ui.Plain("")
+	}
+	c.ui.Plain(s.dim("  waiting for messages…"))
+	c.ui.Plain("")
+}
+
+// printInvite shows the join command flush left and unstyled, so selecting the
+// line copies exactly what the other person needs to paste. Double quotes work
+// in every shell lanchat runs in, including cmd.exe and PowerShell.
+func (c *Client) printInvite() {
+	c.ui.Plain(`lanchat join "` + c.invite.Link() + `"`)
 }
 
 // ---- update notice ----------------------------------------------------------

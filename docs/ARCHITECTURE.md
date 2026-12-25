@@ -5,9 +5,10 @@ This document is for people working on `lanchat`. For usage, see the
 
 ## Design philosophy
 
-`lanchat` has **no server and no state**. Every instance is a peer that sends to
-and listens on a UDP multicast group derived from the room name. That single
-decision drives everything else:
+On a LAN, `lanchat` has **no server and no state**. Every instance is a peer that
+sends to and listens on a UDP multicast group derived from the room name. That
+single decision drives everything else (internet rooms are the one exception,
+covered in [their own section](#internet-rooms)):
 
 - **Nothing to run or keep up.** Peers join and leave freely; the conversation
   can't "go down" because nobody is hosting it.
@@ -27,9 +28,12 @@ internal/
   proto/              Msg record, seq numbers, dedup, bounded encoding, mentions
   roster/             presence tracking (who is here right now)
   transport/          UDP multicast + directed broadcast, interface tracking
+  invite/             internet rooms: link format, room id + key derivation
+  relay/              internet rooms: WebSocket client, reconnect, pacing
   ui/                 raw-mode line editor with Tab completion, thread-safe
                       printer, attention bell, boss-key decoy + replay buffer,
                       OSC 8 link rendering
+relay/                the relay server, a Cloudflare Worker (JavaScript)
 ```
 
 The dependency direction is strictly one-way — nothing in `internal/` imports
@@ -40,6 +44,9 @@ graph TD
     main["cmd/lanchat"] --> chat
     chat --> crypto
     chat --> transport
+    chat --> relay
+    chat --> invite
+    main --> invite
     chat --> roster
     chat --> proto
     chat --> ui
@@ -116,6 +123,47 @@ common failure modes:
 | Burst loss at the socket | 1 MB kernel receive buffer |
 | Room hash colliding with SSDP/SLP groups | reserved 239.255.x.y pairs are skipped |
 
+## Internet rooms
+
+Multicast can't leave the LAN, and home routers block incoming connections, so
+`lanchat share` and `lanchat join` meet at a relay that everyone connects *out*
+to. `chat` sees both kinds of room through one small interface (`link`: Send,
+Read, Close), implemented by `transport.Transport` and `relay.Client`. Frames
+are sealed exactly as on a LAN before they reach either one.
+
+```
+link:  https://<relay>/#<secret>          secret = 16 random bytes, base64url
+
+room id = HKDF-SHA256(secret, info "lanchat-net-v1|room")   → sent to the relay
+key     = HKDF-SHA256(secret, info "lanchat-net-v1|key")    → never leaves the client
+```
+
+- **Why a fragment.** Browsers and HTTP clients don't send the part after `#`,
+  so opening the link in a browser doesn't reveal the secret to the relay. The
+  page shown there has a Content-Security-Policy that blocks all requests.
+- **No open rooms.** A LAN room without a passphrase has a key derived from its
+  name, which is fine on trusted Wi-Fi and not on the internet. Here the secret
+  is always random, and LAN flags such as `-k` are refused rather than ignored.
+- **Replay protection.** A relay can't forge messages but could resend old ones.
+  Internet messages carry their send time (`ts`, inside the encryption).
+  `proto.ReplayGuard` refuses anything over 5 minutes from the local clock and
+  tracks the last 64 sequence numbers per sender. LAN frames have no `ts`, so
+  their wire format is unchanged.
+- **Reconnect.** `relay.Client` pings every 25 s, and after a drop retries with
+  backoff from 1 to 30 s. `chat` then sends a `join`, which refills everyone's
+  roster. Sends fail while offline, and the UI says so. Only frames already accepted
+  just before a drop may still go out after it.
+- **Pacing.** The relay disconnects anyone above 10 frames/s (burst 100). The
+  client holds itself to half that, so pasting a lot of text is slow, not fatal.
+- **Slower presence.** Heartbeats are 30 s with a 75 s timeout, and stop while
+  the room is empty, because each one counts toward the relay's daily allowance.
+  The WebSocket pings above don't count.
+
+The relay (`relay/src/index.js`) maps each room id to one Durable Object that
+copies every frame to the room's other connections. It uses the hibernation API,
+so an idle room costs nothing while people stay connected. It never writes to
+storage. Deployment and limits: [relay/README.md](../relay/README.md).
+
 ## Concurrency model
 
 A running session has five long-lived goroutines plus the main loop:
@@ -124,9 +172,10 @@ A running session has five long-lived goroutines plus the main loop:
 | ---------------- | ------------------------------------------------- |
 | `ui.Run`         | reads keystrokes, delivers finished lines         |
 | `chat.recvLoop`  | decrypts and dispatches incoming datagrams        |
-| `chat.presenceLoop` | sends a heartbeat ping every 4s                |
-| `chat.expireLoop`   | drops peers unheard-from past the TTL (13s)    |
-| `transport.rescanLoop` | refreshes interfaces / multicast membership |
+| `chat.presenceLoop` | sends a heartbeat ping every 4s (internet: 30s) |
+| `chat.expireLoop`   | drops peers unheard-from past the TTL (13s; internet: 75s) |
+| `transport.rescanLoop` | refreshes interfaces / multicast membership (LAN) |
+| `relay.Client.run`  | keeps the relay connection up, with a reader, a writer and a pinger (internet) |
 | main loop        | ranges over `ui.Lines`, handles input & commands  |
 
 (plus a short-lived jittered goroutine per received join — see Presence).
@@ -173,7 +222,14 @@ Unit tests live beside the code they cover:
   released on leave), and link handling (URL detection and punctuation
   trimming, OSC 8 rendering, the http(s)-only open gate, and the raw-mode-only
   rule that keeps piped output plain).
-- `internal/chat` — completion filtering, command-candidate rules, /snooze
+- `internal/invite` — link round-trips, tolerance for messy pastes, rejection of
+  damaged links, fixed derivation vectors, and that the room URL leaks nothing.
+- `internal/relay` — delivery, reconnect, dead-connection detection, flushing the
+  goodbye, error messages, and staying under the relay's rate limit. Set
+  `LANCHAT_TEST_RELAY` to also run against a real relay.
+- `relay/test` — the relay itself in Cloudflare's local runtime: fan-out, room
+  isolation, limits, and the invite page's security headers (`npm test`).
+- `internal/chat` — replay refusal in internet rooms, completion filtering, command-candidate rules, /snooze
   duration parsing/formatting, and the bell-snooze replace-and-expire
   semantics.
 

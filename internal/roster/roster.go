@@ -22,12 +22,19 @@ type peer struct {
 // Roster is the set of currently present peers, keyed by instance id. It is
 // safe for concurrent use.
 type Roster struct {
+	ttl   time.Duration
 	mu    sync.Mutex
 	peers map[string]*peer
 }
 
-// New returns an empty Roster ready for use.
-func New() *Roster { return &Roster{peers: make(map[string]*peer)} }
+// New returns an empty Roster with the LAN's presenceTTL.
+func New() *Roster { return NewTTL(presenceTTL) }
+
+// NewTTL returns an empty Roster that drops peers unheard-from for ttl, for
+// rooms with a different heartbeat interval.
+func NewTTL(ttl time.Duration) *Roster {
+	return &Roster{ttl: ttl, peers: make(map[string]*peer)}
+}
 
 // Seen records activity from a peer. It reports whether this is the first
 // sighting (so the caller can announce a join exactly once) and, when it is
@@ -65,10 +72,10 @@ type Departure struct {
 	Nick string
 }
 
-// Expire drops peers not heard from within presenceTTL, returning who left so
+// Expire drops peers not heard from within the TTL, returning who left so
 // the caller can announce the departures and release per-peer state.
 func (r *Roster) Expire() (left []Departure) {
-	cutoff := time.Now().Add(-presenceTTL)
+	cutoff := time.Now().Add(-r.ttl)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, p := range r.peers {

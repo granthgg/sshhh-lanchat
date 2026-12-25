@@ -35,6 +35,10 @@ type Msg struct {
 	N  string `json:"n"`           // sender nickname
 	S  uint64 `json:"s"`           // per-sender sequence number
 	B  string `json:"b,omitempty"` // body text
+
+	// TS is the send time in Unix milliseconds. Only internet rooms set it
+	// (see ReplayGuard); LAN frames leave it out.
+	TS int64 `json:"ts,omitempty"`
 }
 
 // Sizing. A standard Ethernet MTU leaves 1472 bytes of UDP payload

@@ -12,7 +12,8 @@
 
 **Ephemeral, encrypted terminal chat for your LAN.**
 
-No server · no accounts · nothing on disk — close the window and it never happened.
+No server · no accounts · nothing on disk — close the window and it never happened.<br>
+Friends somewhere else? [Share a link](#chat-over-the-internet) and chat over the internet.
 
 [![CI](https://github.com/granthgg/sshhh-lanchat/actions/workflows/ci.yml/badge.svg)](https://github.com/granthgg/sshhh-lanchat/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/granthgg/sshhh-lanchat?sort=semver)](https://github.com/granthgg/sshhh-lanchat/releases/latest)
@@ -60,6 +61,34 @@ give every person their own stable color — no two people in the room share
 one, even with the same name. Prefer not to put the passphrase on the command
 line? Use `-ask` (prompts without echoing) or the `CHAT_KEY` environment
 variable.
+
+## Chat over the internet
+
+For people who aren't on your Wi-Fi, open a room with a link:
+
+```sh
+lanchat share            # opens a room and prints the command to join it
+```
+
+```sh
+lanchat join "https://lanchat.sshhh-lanchat.workers.dev/#<secret>"
+```
+
+Send the join command to whoever you want there. Everything else works as it
+does on a LAN, and `/invite` shows the command again.
+
+These rooms go through a **relay**: a small program that passes messages between
+people whose networks can't reach each other directly. lanchat comes with one
+set up, so there is nothing to configure. It runs on a free plan with a daily
+limit that everyone shares. To run your own, see
+[relay/README.md](relay/README.md), then use `-relay <address>` or the
+`LANCHAT_RELAY` environment variable. People who join don't need either, because
+the link names the relay.
+
+- **The relay can't read anything.** Messages are encrypted on your computer. The key is the part of the link after the `#`, which is never sent to the relay.
+- **The link is the key.** Anyone who has it can read the room and join it, so share it privately. To shut someone out, start a new room.
+- **Keep it out of your shell history** by running `lanchat join` on its own and pasting the link when asked.
+- **Dropped connections come back by themselves.** Anything you type while offline is marked "not sent".
 
 ## Install
 
@@ -184,6 +213,7 @@ and the uninstaller removes it too.
 | `/me <action>` | send an action, e.g. `* alice waves` |
 | `/snooze [time\|off]` | pause the message bell — `/snooze` = 15 min, `/snooze 1h`, `/snooze off` |
 | `/open` | open the most recently shared link in your browser |
+| `/invite` | show the join command again (internet rooms) |
 | `/clear` | clear the screen |
 | `/boss` | hide behind fake build output |
 | `/quit` | leave |
@@ -208,6 +238,8 @@ Paste its link: image URLs are tagged `[image]` so they read at a glance. In
 
 ## Flags
 
+`-r`, `-k`, `-ask`, `-iface`, `-ttl` and `-no-broadcast` are for LAN rooms only.
+
 | Flag | Meaning | Default |
 |------|---------|---------|
 | `-r`, `-room <name>` | Channel to join | `lobby` |
@@ -222,6 +254,7 @@ Paste its link: image URLs are tagged `[image]` so they read at a glance. In
 | `-no-broadcast` | Disable the broadcast fallback | off |
 | `-no-bell` | Don't ring the terminal bell on new messages | off |
 | `-no-update-check` | Don't check GitHub for a newer release on start | off |
+| `-relay <url>` | Use your own relay for `lanchat share` (or set `LANCHAT_RELAY`) | built in |
 | `-version` | Print version | |
 
 > **Passphrases:** prefer `-ask` or the `CHAT_KEY` environment variable over
@@ -238,6 +271,9 @@ the chat. Run with `-stealth` to disguise the normal prompt as a shell too —
 chat lines then render as flat, logger-style output and the bell stays off.
 
 ## How it works
+
+This describes LAN rooms, the default. [Internet rooms](#chat-over-the-internet)
+send the same encrypted messages through a relay instead.
 
 There is **no host and no server**. Every instance sends and receives on a UDP
 **multicast** group derived from the room name — so there's nothing to keep
@@ -256,9 +292,9 @@ Delivery is layered to survive messy real-world LANs:
 
 **Update notices.** On start, `lanchat` makes one HTTPS GET to the GitHub
 Releases API and, if a newer stable release is out, prints a dim system notice
-with the one-line installer for your platform. It's the only internet traffic
-the program ever makes — chat itself never leaves the LAN — and it carries no
-identifying data, times out in a few seconds, and fails silently when offline.
+with the one-line installer for your platform. In a LAN room it's the only
+internet traffic the program makes — chat itself never leaves the LAN — and it
+carries no identifying data, times out in a few seconds, and fails silently when offline.
 Stealth mode skips it, and `-no-update-check` disables it permanently.
 
 Wire format, package layout, and threading model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -274,6 +310,13 @@ captured packets are unreadable ciphertext.
 - **Privacy in open rooms.** With no passphrase, the key derives from the room name alone — treat an open room as a public channel on that LAN. The startup banner tells you which mode you're in.
 - **Identity.** Anyone with the passphrase can use any nickname; there is no proof that "alice" is Alice.
 - **Forward secrecy or message signing.** It's a lightweight LAN toy, not Signal — don't send anything you wouldn't say out loud in the office.
+
+**Internet rooms** always use a random 128-bit secret, so there is no open or
+guessable room. Each message also carries its send time inside the encryption,
+and lanchat refuses repeats and anything more than 5 minutes old, so a dishonest
+relay can't replay old messages. A relay can still see IP addresses, message
+times and sizes, and it can delay or drop messages. The other limits above
+apply too.
 
 Incoming text is stripped of control characters before display, so a peer can't
 inject terminal escape sequences. The only escapes ever written are the ones
@@ -296,10 +339,16 @@ its old PATH. Open a new terminal (or run `hash -r`).
 6. **VPN.** Auto-detection skips tunnels; to chat over a multicast-capable tunnel, pin it with `-iface utun3` (names via `ifconfig` / `ip addr` / `ipconfig`).
 7. **Debug:** run with `CHAT_DEBUG=1` to print received-packet diagnostics to stderr.
 
+**Trouble in an internet room?**
+
+- **"can't reach the relay"** — check your connection. Some office networks block `workers.dev` addresses; lanchat follows the `HTTPS_PROXY` environment variable if your network needs a proxy.
+- **"ignoring a message from …"** — one of your computers has the wrong time. Turn on automatic date and time on both.
+- **`lanchat join` opens the "lobby" instead** — that copy of lanchat is too old to know the command. Update it.
+
 ## Limitations (by design)
 
 - **Best-effort delivery.** UDP can drop a packet on a congested network; a missed line is simply missed — it matches the ephemeral, no-storage model, and the multicast + broadcast layering makes loss rare.
-- **Single LAN segment by default.** TTL 1 won't cross routers — it's a *local* chat (see `-ttl`).
+- **Single LAN segment by default.** TTL 1 won't cross routers — it's a *local* chat (see `-ttl`, or [share a link](#chat-over-the-internet) to go further).
 - **Text only.** A message is one small, never-fragmented datagram, so file and image *bytes* never cross the wire — share a link instead (image URLs are tagged `[image]`). That bound is exactly what keeps delivery reliable on flaky Wi-Fi.
 - **Multiple instances on one macOS machine** share a socket, so which window receives a looped-back packet can be unreliable. One instance per machine — normal use — is unaffected.
 
@@ -315,9 +364,11 @@ make cross      # binaries for all desktop targets into dist/
 Standard Go layout: `cmd/lanchat/` is the CLI entry point, and
 `internal/{chat,crypto,proto,roster,transport,ui}` hold the session loop,
 key derivation + AES-GCM sealing, message records/dedup, presence tracking,
-UDP multicast/broadcast, and the raw-mode terminal UI. Zero third-party
-crypto — encryption is Go's standard library; `golang.org/x/{net,term,sys}`
-are the only dependencies. Deeper tour in
+UDP multicast/broadcast, and the raw-mode terminal UI.
+`internal/{invite,relay}` add invite links and the internet connection, and
+`relay/` is the Cloudflare program. Zero third-party crypto — encryption is
+Go's standard library; `golang.org/x/{net,term,sys}` and
+`github.com/coder/websocket` are the only dependencies. Deeper tour in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the release process (push a
 version tag, CI builds + checksums + publishes) in
 [docs/RELEASING.md](docs/RELEASING.md).

@@ -8,6 +8,10 @@
 /legacy
 .claude
 
+# relay (Cloudflare Worker) tooling
+/relay/node_modules/
+/relay/.wrangler/
+
 # test / coverage output
 *.out
 coverage.*
