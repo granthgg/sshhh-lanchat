@@ -78,6 +78,24 @@ func (r *fakeRelay) setRefuse(status int) {
 	r.mu.Unlock()
 }
 
+// waitPeers blocks until exactly n people are in the room. A client's Dial can
+// return before the handler above has registered it (the real relay registers
+// first), and a frame sent in that gap would not reach it.
+func (r *fakeRelay) waitPeers(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		r.mu.Lock()
+		got := len(r.conns)
+		r.mu.Unlock()
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d people in the room, want %d", got, n)
+		}
+	}
+}
+
 func (r *fakeRelay) dropAll() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -134,6 +152,7 @@ func TestFramesReachPeers(t *testing.T) {
 	r := newFakeRelay(t)
 	a, _ := connect(t, r.URL)
 	b, _ := connect(t, r.URL)
+	r.waitPeers(t, 2)
 	if err := a.Send([]byte("hello")); err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +167,7 @@ func TestReconnects(t *testing.T) {
 	r := newFakeRelay(t)
 	a, states := connect(t, r.URL)
 	b, bStates := connect(t, r.URL)
+	r.waitPeers(t, 2)
 
 	r.setRefuse(http.StatusServiceUnavailable)
 	r.dropAll()
@@ -157,9 +177,11 @@ func TestReconnects(t *testing.T) {
 		t.Fatalf("Send while offline = %v, want ErrOffline", err)
 	}
 
+	r.waitPeers(t, 0)
 	r.setRefuse(0)
 	waitState(t, states, true)
 	waitState(t, bStates, true)
+	r.waitPeers(t, 2)
 	if err := a.Send([]byte("back")); err != nil {
 		t.Fatalf("Send after reconnect: %v", err)
 	}
@@ -199,6 +221,7 @@ func TestCloseFlushesQueue(t *testing.T) {
 	r := newFakeRelay(t)
 	a, _ := connect(t, r.URL)
 	b, _ := connect(t, r.URL)
+	r.waitPeers(t, 2)
 	if err := a.Send([]byte("bye")); err != nil {
 		t.Fatal(err)
 	}
@@ -214,6 +237,7 @@ func TestCloseFlushesQueue(t *testing.T) {
 func TestCloseIsPromptWhileOffline(t *testing.T) {
 	r := newFakeRelay(t)
 	c, states := connect(t, r.URL)
+	r.waitPeers(t, 1)
 	r.setRefuse(http.StatusServiceUnavailable)
 	r.dropAll()
 	waitState(t, states, false)
