@@ -28,7 +28,8 @@ internal/
   roster/             presence tracking (who is here right now)
   transport/          UDP multicast + directed broadcast, interface tracking
   ui/                 raw-mode line editor with Tab completion, thread-safe
-                      printer, attention bell, boss-key decoy + replay buffer
+                      printer, attention bell, boss-key decoy + replay buffer,
+                      OSC 8 link rendering
 ```
 
 The dependency direction is strictly one-way — nothing in `internal/` imports
@@ -167,9 +168,11 @@ Unit tests live beside the code they cover:
 - `internal/transport` — deterministic room→group mapping, reserved-group
   avoidance, and directed-broadcast address math.
 - `internal/ui` — Tab-completion mechanics (suffixes, cycling, mid-line
-  tails), the boss-mode replay buffer (held lines, silence, cap), and
+  tails), the boss-mode replay buffer (held lines, silence, cap),
   speaker-color assignment (distinct while slots last, stable across renames,
-  released on leave).
+  released on leave), and link handling (URL detection and punctuation
+  trimming, OSC 8 rendering, the http(s)-only open gate, and the raw-mode-only
+  rule that keeps piped output plain).
 - `internal/chat` — completion filtering, command-candidate rules, /snooze
   duration parsing/formatting, and the bell-snooze replace-and-expire
   semantics.

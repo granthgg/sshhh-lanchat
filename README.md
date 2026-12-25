@@ -183,11 +183,13 @@ and the uninstaller removes it too.
 | `/nick <name>` | change your display name (keeps your color) |
 | `/me <action>` | send an action, e.g. `* alice waves` |
 | `/snooze [time\|off]` | pause the message bell — `/snooze` = 15 min, `/snooze 1h`, `/snooze off` |
+| `/open` | open the most recently shared link in your browser |
 | `/clear` | clear the screen |
 | `/boss` | hide behind fake build output |
 | `/quit` | leave |
 | **Tab** | complete nicknames and commands — press again to cycle matches |
 | **Ctrl-B** | **instant boss key** — hide immediately, any key restores |
+| **Ctrl-O** | open the most recently shared link |
 
 Lines mentioning **your name** are shown in bold, and every arriving message
 rings the **terminal bell** — in a background window that badges the Dock icon
@@ -195,6 +197,14 @@ rings the **terminal bell** — in a background window that badges the Dock icon
 Terminal). `/snooze` quiets it for a while; `-no-bell` for the whole session.
 The usual editing keys work: arrows (move / history), Home/End, Ctrl-A/E,
 Ctrl-U, Ctrl-W, Ctrl-L.
+
+**Links.** URLs in a message are underlined and **clickable** (click or
+⌘/Ctrl-click, depending on your terminal) in iTerm2, WezTerm, kitty, GNOME
+Terminal, Konsole and Windows Terminal; `/open` — or **Ctrl-O** — opens the
+last one shared without reaching for the mouse. Terminals that don't do
+hyperlinks simply show the plain URL, so nothing breaks. **Sending a picture?**
+Paste its link: image URLs are tagged `[image]` so they read at a glance. In
+`-stealth` the decoration is dropped and links stay flat log text.
 
 ## Flags
 
@@ -265,9 +275,11 @@ captured packets are unreadable ciphertext.
 - **Identity.** Anyone with the passphrase can use any nickname; there is no proof that "alice" is Alice.
 - **Forward secrecy or message signing.** It's a lightweight LAN toy, not Signal — don't send anything you wouldn't say out loud in the office.
 
-Incoming text is stripped of control characters before display, so a peer
-can't inject terminal escape sequences — but a shared passphrase still means
-shared trust.
+Incoming text is stripped of control characters before display, so a peer can't
+inject terminal escape sequences. The only escapes ever written are the ones
+lanchat generates itself, locally, *after* sanitizing — the styling and the
+clickable-link wrapper — and `/open` refuses to launch anything that isn't an
+`http`/`https` URL. But a shared passphrase still means shared trust.
 
 ## Troubleshooting
 
@@ -288,6 +300,7 @@ its old PATH. Open a new terminal (or run `hash -r`).
 
 - **Best-effort delivery.** UDP can drop a packet on a congested network; a missed line is simply missed — it matches the ephemeral, no-storage model, and the multicast + broadcast layering makes loss rare.
 - **Single LAN segment by default.** TTL 1 won't cross routers — it's a *local* chat (see `-ttl`).
+- **Text only.** A message is one small, never-fragmented datagram, so file and image *bytes* never cross the wire — share a link instead (image URLs are tagged `[image]`). That bound is exactly what keeps delivery reliable on flaky Wi-Fi.
 - **Multiple instances on one macOS machine** share a socket, so which window receives a looped-back packet can be unreliable. One instance per machine — normal use — is unaffected.
 
 ## Development

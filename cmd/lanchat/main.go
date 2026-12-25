@@ -9,8 +9,9 @@
 //	lanchat -r team -k hunter2     # a private, encrypted room
 //	lanchat -n alice               # set your name
 //
-// In-session commands: /who /nick /me /snooze /clear /boss /help /quit
-// Press Ctrl-B at any time to instantly hide the screen (boss key).
+// In-session commands: /who /nick /me /snooze /open /clear /boss /help /quit
+// Press Ctrl-B at any time to instantly hide the screen (boss key), and Ctrl-O
+// to open the most recently shared link.
 package main
 
 import (
@@ -168,8 +169,9 @@ examples:
   lanchat -n alice -color             named, with colored nicks
 
 in session: type a message and press Enter to send
-            /who  /nick <name>  /me <action>  /snooze [time|off]  /clear  /boss  /quit
+            /who  /nick <name>  /me <action>  /snooze [time|off]  /open  /clear  /boss  /quit
             Tab completes names & commands; Ctrl-B hides the screen (boss key)
+            URLs are clickable; Ctrl-O (or /open) opens the last link shared
 `, version)
 }
 

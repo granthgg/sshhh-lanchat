@@ -156,7 +156,7 @@ func (c *Client) setNick(n string) {
 
 // commandNames are the canonical slash commands offered by Tab completion
 // (aliases like /exit and /names still work, they just aren't suggested).
-var commandNames = []string{"/boss", "/clear", "/help", "/me", "/nick", "/quit", "/snooze", "/who"}
+var commandNames = []string{"/boss", "/clear", "/help", "/me", "/nick", "/open", "/quit", "/snooze", "/who"}
 
 // completions is the UI's Tab-completion source: slash commands at the start
 // of the line, and the nicknames currently in the room anywhere.
@@ -242,13 +242,19 @@ func (c *Client) command(line string) (quit bool) {
 		}
 	case "/clear":
 		c.ui.ClearScreen()
+	case "/open", "/o":
+		if url, ok := c.ui.OpenLastLink(); ok {
+			c.ui.System("opening " + url)
+		} else {
+			c.ui.System("no link yet — /open (or Ctrl-O) opens the last link shared")
+		}
 	case "/boss":
 		c.ui.ToggleBoss()
 	case "/snooze":
 		c.snoozeCmd(fields)
 	case "/help", "/?":
-		c.ui.System("commands: /who  /nick <name>  /me <action>  /snooze [time|off]  /clear  /boss  /quit")
-		c.ui.System("keys: Tab completes names & commands (repeat to cycle) · Ctrl-B = instant hide")
+		c.ui.System("commands: /who  /nick <name>  /me <action>  /snooze [time|off]  /open  /clear  /boss  /quit")
+		c.ui.System("keys: Tab completes names & commands (repeat to cycle) · Ctrl-B = instant hide · Ctrl-O = open last link")
 	default:
 		c.ui.System("unknown command " + fields[0] + " — try /help")
 	}

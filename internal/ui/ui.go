@@ -45,6 +45,10 @@ type UI struct {
 	hiddenBuf     []string // lines held while hidden, replayed on restore
 	hiddenDropped int      // lines beyond the buffer cap, oldest first
 
+	// lastLink is the most recent URL shown in a chat line, opened by
+	// /open or Ctrl-O. Written from the format path, read from input; mu-guarded.
+	lastLink string
+
 	// Speaker colors (-color): each speaker key (sender instance id) holds
 	// one palette slot for as long as they're present, so two people never
 	// share a color while free slots remain — even two people using the same
@@ -263,6 +267,15 @@ func (u *UI) format(key, nick, text string, system, mention bool) string {
 	if u.color {
 		styled = u.sgr(strconv.Itoa(u.colorFor(key, nick)), name)
 	}
+	// Linkify only on a real terminal, so captured/piped output stays plain
+	// (same contract as sgr). Runs after the body is sanitized upstream, so
+	// the OSC 8 escapes are generated locally, never carried on the wire.
+	if u.raw {
+		if spans := findURLs(text); len(spans) > 0 {
+			text = renderLinkSpans(text, spans)
+			u.setLastLink(spans[len(spans)-1].href)
+		}
+	}
 	if mention {
 		text = u.sgr("1", text)
 	}
@@ -330,6 +343,31 @@ func (u *UI) ForgetColor(key string) {
 			delete(u.colorUse, c)
 		}
 	}
+}
+
+// ---- links -----------------------------------------------------------------
+
+// setLastLink records href as the target for /open and Ctrl-O. Called from the
+// format path (no lock held there), so it takes mu itself.
+func (u *UI) setLastLink(href string) {
+	u.mu.Lock()
+	u.lastLink = href
+	u.mu.Unlock()
+}
+
+// OpenLastLink launches the most recently shown chat link in the default
+// browser and returns it. ok is false when no link has appeared yet (or the
+// stored value isn't an http/https URL). The launch is best-effort and
+// detached — a failure to spawn the opener is not surfaced.
+func (u *UI) OpenLastLink() (url string, ok bool) {
+	u.mu.Lock()
+	link := u.lastLink
+	u.mu.Unlock()
+	if url, ok = openableURL(link); !ok {
+		return "", false
+	}
+	_ = openBrowser(url)
+	return url, true
 }
 
 // hashIdx maps a nickname to its preferred palette slot (FNV-1a — the same
@@ -433,6 +471,12 @@ func (u *UI) Run() {
 			u.ClearScreen()
 		case 2: // Ctrl-B — instant boss key
 			u.ToggleBoss()
+		case 15: // Ctrl-O — open the most recent link
+			if url, ok := u.OpenLastLink(); ok {
+				u.System("opening " + url)
+			} else {
+				u.System("no link yet — Ctrl-O / /open opens the last one shared")
+			}
 		case 1: // Ctrl-A — home
 			u.moveTo(0)
 		case 5: // Ctrl-E — end
