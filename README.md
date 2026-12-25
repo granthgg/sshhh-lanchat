@@ -33,7 +33,7 @@ while your window is open; the UI reads like log output, and one keystroke
 swaps it for a fake build if someone walks by.
 
 ```
-  lanchat 2.6.1 — ephemeral encrypted LAN chat
+  lanchat 2.7.0 — ephemeral encrypted LAN chat
   ────────────────────────────────────────────────────────────────
   room   "lobby" · OPEN — anyone on this Wi-Fi can read it
   you    "granth" · rename with /nick <name>
