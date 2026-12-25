@@ -25,7 +25,7 @@ Friends somewhere else? [Share a link](#chat-over-the-internet) and chat over th
 </div>
 
 Talk to people on the **same Wi-Fi** straight from a terminal. **sshhh-lanchat**
-is a single ~3 MB binary — the `lanchat` command — with no runtime
+is a single ~6 MB binary — the `lanchat` command — with no runtime
 dependencies. Everyone who runs it with the same
 **room** and **passphrase** is in the same conversation, like tuning a
 walkie-talkie to a channel. Messages are encrypted on the wire and exist only
