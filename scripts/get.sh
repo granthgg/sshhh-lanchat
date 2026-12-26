@@ -13,7 +13,7 @@
 # published checksums (done automatically here), or read the source and build
 # it yourself.
 #
-#   LANCHAT_VERSION=v2.7.0 sh get.sh    # pin a release (default: latest)
+#   LANCHAT_VERSION=v2.8.0 sh get.sh    # pin a release (default: latest)
 
 set -eu
 

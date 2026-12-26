@@ -13,7 +13,7 @@
 # way; the checksum verification is what establishes it is the exact file CI
 # built from the tagged source.
 #
-# Pin a version:   $env:LANCHAT_VERSION = 'v2.7.0'; irm ... | iex
+# Pin a version:   $env:LANCHAT_VERSION = 'v2.8.0'; irm ... | iex
 #
 # NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 files as
 # ANSI, so non-ASCII characters corrupt the script.

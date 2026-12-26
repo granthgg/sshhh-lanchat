@@ -34,7 +34,7 @@ import (
 	"github.com/granthgg/sshhh-lanchat/internal/ui"
 )
 
-const version = "2.7.0"
+const version = "2.8.0"
 
 // defaultRelay is where "lanchat share" opens rooms unless -relay or
 // LANCHAT_RELAY says otherwise. If you build your own version, point it at a
