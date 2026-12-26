@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,10 +38,16 @@ var (
 const (
 	dialTimeout  = 15 * time.Second
 	writeTimeout = 10 * time.Second
-	flushTimeout = time.Second // how long Close waits for the goodbye to go out
+	flushTimeout = time.Second // how long Close waits beyond what pacing needs
 
 	// maxFrame is the largest frame accepted, matching the relay's own cap.
 	maxFrame = 2048
+
+	// Frames sent just before a connection breaks may never have arrived, so
+	// they are sent again on the next one. Peers drop the ones they already
+	// have, and the limits stay well inside what their replay guard accepts.
+	resendMax = 50
+	resendAge = 2 * time.Minute
 
 	// queueLen bounds how many frames can wait for the pacer.
 	queueLen = 256
@@ -75,14 +82,70 @@ type Client struct {
 	timing timing
 
 	in     chan []byte // frames from the room, for Read
-	out    chan []byte // frames waiting to be sent
+	out    chan *sent  // frames waiting to be sent
 	online atomic.Bool
+
+	mu          sync.Mutex
+	unconfirmed []*sent // oldest first
 
 	ctx       context.Context
 	cancel    context.CancelFunc
 	closing   chan struct{} // closed by Close: flush, say goodbye, stop
 	finished  chan struct{} // closed when run returns
 	closeOnce sync.Once
+}
+
+// sent is a frame the relay may not have received.
+type sent struct {
+	frame   []byte
+	queued  time.Time // by the clock on the wall
+	written time.Time // when it was written to the current connection, or zero
+}
+
+// newSent leaves out Go's monotonic clock reading (what Round(0) does): that
+// clock can stop while a laptop sleeps, and would make hours-old frames look
+// fresh when it wakes.
+func newSent(frame []byte) *sent { return &sent{frame: frame, queued: time.Now().Round(0)} }
+
+// expired reports whether a frame is too old to be worth sending: others would
+// refuse it, and take our clock for wrong.
+func (f *sent) expired() bool { return time.Since(f.queued) > resendAge }
+
+// track adds a frame about to be written.
+func (c *Client) track(f *sent) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unconfirmed = append(c.unconfirmed, f)
+	if n := len(c.unconfirmed); n > resendMax {
+		c.unconfirmed = c.unconfirmed[n-resendMax:]
+	}
+}
+
+func (c *Client) wrote(f *sent) {
+	c.mu.Lock()
+	f.written = time.Now()
+	c.mu.Unlock()
+}
+
+// confirm forgets what was written before a ping that was answered: a connection
+// delivers in order, so those frames arrived too.
+func (c *Client) confirm(pinged time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unconfirmed = slices.DeleteFunc(c.unconfirmed, func(f *sent) bool {
+		return !f.written.IsZero() && f.written.Before(pinged)
+	})
+}
+
+// resend returns what a new connection has to send again.
+func (c *Client) resend() []*sent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unconfirmed = slices.DeleteFunc(c.unconfirmed, (*sent).expired)
+	for _, f := range c.unconfirmed {
+		f.written = time.Time{}
+	}
+	return slices.Clone(c.unconfirmed)
 }
 
 // Dial connects to a room. It fails right away if the relay can't be reached,
@@ -99,7 +162,7 @@ func Dial(roomURL string) (*Client, error) {
 		first:    conn,
 		timing:   defaultTiming,
 		in:       make(chan []byte, queueLen),
-		out:      make(chan []byte, queueLen),
+		out:      make(chan *sent, queueLen),
 		ctx:      ctx,
 		cancel:   cancel,
 		closing:  make(chan struct{}),
@@ -121,7 +184,7 @@ func (c *Client) Send(frame []byte) error {
 		return ErrOffline
 	}
 	select {
-	case c.out <- frame:
+	case c.out <- newSent(frame):
 		return nil
 	default:
 		return ErrTooFast
@@ -139,14 +202,31 @@ func (c *Client) Read(buf []byte) (int, net.Addr, error) {
 	}
 }
 
-// Close sends whatever is still queued (normally the "leave" message), waiting
-// briefly for it to go out, and disconnects.
+// Pending is how many frames are still waiting to be sent.
+func (c *Client) Pending() int { return len(c.out) }
+
+// Discard drops what is still waiting to be sent, and returns how many frames
+// that was.
+func (c *Client) Discard() (n int) {
+	for {
+		select {
+		case <-c.out:
+			n++
+		default:
+			return n
+		}
+	}
+}
+
+// Close sends whatever is still queued and disconnects. Normally that is only
+// the "leave" message, but after a long paste it can take a while.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		wait := flushTimeout + time.Duration(float64(c.Pending()+1)/sendRate*float64(time.Second))
 		close(c.closing)
 		select {
 		case <-c.finished:
-		case <-time.After(flushTimeout):
+		case <-time.After(wait):
 		}
 		c.cancel()
 	})
@@ -219,7 +299,10 @@ func (c *Client) serve(conn *websocket.Conn) {
 // the connection, which ends serve's read loop and triggers a reconnect.
 func (c *Client) write(ctx context.Context, conn *websocket.Conn) {
 	pace := pacer{tokens: sendBurst, at: time.Now()}
-	send := func(frame []byte) bool {
+	send := func(f *sent) bool {
+		if f.expired() {
+			return true
+		}
 		select {
 		case <-time.After(pace.next(time.Now())):
 		case <-ctx.Done():
@@ -227,25 +310,33 @@ func (c *Client) write(ctx context.Context, conn *websocket.Conn) {
 		}
 		wctx, cancel := context.WithTimeout(ctx, writeTimeout)
 		defer cancel()
-		if err := conn.Write(wctx, websocket.MessageBinary, frame); err != nil {
+		if err := conn.Write(wctx, websocket.MessageBinary, f.frame); err != nil {
 			_ = conn.CloseNow()
 			return false
 		}
+		c.wrote(f)
 		return true
+	}
+	for _, f := range c.resend() {
+		if !send(f) {
+			return
+		}
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case frame := <-c.out:
-			if !send(frame) {
+		case f := <-c.out:
+			c.track(f)
+			if !send(f) {
 				return
 			}
 		case <-c.closing:
 			for {
 				select {
-				case frame := <-c.out:
-					if !send(frame) {
+				case f := <-c.out:
+					c.track(f)
+					if !send(f) {
 						return
 					}
 				default:
@@ -269,6 +360,7 @@ func (c *Client) keepalive(ctx context.Context, conn *websocket.Conn) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			began := time.Now()
 			pctx, cancel := context.WithTimeout(ctx, c.timing.pingTimeout)
 			err := conn.Ping(pctx)
 			cancel()
@@ -276,6 +368,7 @@ func (c *Client) keepalive(ctx context.Context, conn *websocket.Conn) {
 				_ = conn.CloseNow()
 				return
 			}
+			c.confirm(began)
 		}
 	}
 }

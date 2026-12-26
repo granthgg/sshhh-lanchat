@@ -86,6 +86,17 @@ func TestLatest(t *testing.T) {
 	}
 }
 
+// Release notes and asset lists grow; that must not silence the notice.
+func TestLatestLargeRelease(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"tag_name":"v9.9.9","body":%q}`, strings.Repeat("notes ", 20_000))
+	}))
+	defer srv.Close()
+	if got, err := Latest(context.Background(), srv.URL); got != "9.9.9" || err != nil {
+		t.Fatalf("Latest = %q, %v, want 9.9.9", got, err)
+	}
+}
+
 func TestLatestFailures(t *testing.T) {
 	// HTTP error status.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +133,7 @@ func TestLatestFailures(t *testing.T) {
 
 func TestCommand(t *testing.T) {
 	cmd := Command()
-	if !strings.Contains(cmd, "sshhh-lanchat.tech/install.") {
+	if !strings.Contains(cmd, "https://raw.githubusercontent.com/granthgg/sshhh-lanchat/main/scripts/get.") {
 		t.Fatalf("Command %q does not point at the documented installer", cmd)
 	}
 	if strings.Contains(cmd, "\n") {

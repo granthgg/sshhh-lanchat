@@ -1,6 +1,7 @@
 package roster
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -68,5 +69,19 @@ func TestExpireReturnsDepartures(t *testing.T) {
 	}
 	if got := r.List(); len(got) != 0 {
 		t.Fatalf("List after expire = %v, want empty", got)
+	}
+}
+
+// Someone inventing people must not use up memory, or silence real newcomers.
+func TestRosterIsBounded(t *testing.T) {
+	r := New()
+	for i := range 3 * maxPeers {
+		r.Seen(fmt.Sprint(i), "x")
+	}
+	if n := len(r.List()); n != maxPeers || !r.Full() || New().Full() {
+		t.Fatalf("%d people listed, want %d", n, maxPeers)
+	}
+	if prev, isNew := r.Seen("late", "ann"); isNew || prev != "ann" {
+		t.Errorf("a full roster reported %q, %v: want nothing to announce", prev, isNew)
 	}
 }

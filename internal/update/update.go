@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"runtime"
 	"strconv"
 	"strings"
@@ -33,10 +32,10 @@ const (
 	dialTimeout  = 2 * time.Second
 	totalTimeout = 4 * time.Second
 
-	// maxBody caps how much of the response is read. The full release JSON
-	// can be tens of kilobytes (notes, asset lists) but tag_name sits at
-	// the very top — a small cap makes a hostile or broken endpoint cheap.
-	maxBody = 16 << 10
+	// maxBody caps how much of the response is read. The release JSON grows
+	// with its notes and asset list and must be read whole to be decoded, so
+	// this is far above any real one: over the cap, update notices stop.
+	maxBody = 1 << 20
 )
 
 // client is a private transport: HTTPS only, no redirects followed (the API
@@ -72,21 +71,6 @@ func Latest(ctx context.Context, baseURL string) (string, error) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "lanchat-update-check")
 
-	// Abort the in-flight request the moment the session ends: waiting on a
-	// connection that can no longer report anything just delays goroutine
-	// teardown.
-	var conn net.Conn
-	trace := &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) { conn = info.Conn },
-	}
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-	go func() {
-		<-ctx.Done()
-		if conn != nil {
-			conn.Close()
-		}
-	}()
-
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
@@ -96,8 +80,6 @@ func Latest(ctx context.Context, baseURL string) (string, error) {
 		return "", fmt.Errorf("unexpected status %s", resp.Status)
 	}
 
-	// tag_name is the first field in GitHub's release payload, so decoding
-	// from a bounded reader costs almost nothing and stops early.
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
@@ -178,13 +160,14 @@ func parseSemver(v string) (major, minor, patch int, ok bool) {
 	return nums[0], nums[1], nums[2], true
 }
 
-// Command is the update one-liner to suggest for the current platform. It
-// points at the same checksum-verifying installers documented in the README,
-// served from the project's own domain (which redirects to the raw scripts).
-// Building from source? The git path keeps you honest instead.
+// Command is the update one-liner to suggest for the current platform. It names
+// the repository itself rather than the project's website: this text is built
+// into every installed copy, and a domain that ever lapsed would let its next
+// owner tell all of them what to run.
 func Command() string {
+	const scripts = "https://raw.githubusercontent.com/granthgg/sshhh-lanchat/main/scripts/"
 	if runtime.GOOS == "windows" {
-		return "irm https://sshhh-lanchat.tech/install.ps1 | iex"
+		return "irm " + scripts + "get.ps1 | iex"
 	}
-	return "curl -fsSL https://sshhh-lanchat.tech/install.sh | sh"
+	return "curl -fsSL " + scripts + "get.sh | sh"
 }

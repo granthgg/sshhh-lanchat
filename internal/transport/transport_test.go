@@ -2,6 +2,7 @@ package transport
 
 import (
 	"net"
+	"strings"
 	"testing"
 )
 
@@ -17,6 +18,16 @@ func TestGroupForDeterministic(t *testing.T) {
 	}
 	if groupFor("team").Equal(groupFor("other")) {
 		t.Fatal("different rooms should usually differ (hash collision is unlucky)")
+	}
+}
+
+// A mistyped -iface must say so, not open a room nobody can reach.
+func TestOpenRejectsUnknownInterface(t *testing.T) {
+	if tr, err := Open(Options{Room: "team", Iface: "nosuch0"}); err == nil {
+		tr.Close()
+		t.Fatal("no error for an interface that does not exist")
+	} else if !strings.Contains(err.Error(), `"nosuch0"`) {
+		t.Fatalf("error does not name the interface: %v", err)
 	}
 }
 

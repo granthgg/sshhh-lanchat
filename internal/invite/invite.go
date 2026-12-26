@@ -7,8 +7,10 @@
 // The part before the # says which relay to meet at. The part after it is a
 // random secret, and everything about the room is derived from it: the room id
 // the relay uses to match people up, and the encryption key the relay never
-// sees. URL fragments are not sent in HTTP requests, so even opening the link
-// in a browser does not hand the secret to the relay.
+// sees. Fragments are not sent in HTTP requests, so opening the link in a browser
+// doesn't send the secret either. But the page it shows comes from the relay, and
+// a relay that was taken over could serve one that reads the fragment. Joining
+// from lanchat never loads a page, and so doesn't depend on that.
 //
 // Both values come out of HKDF with different labels, so knowing the room id
 // (as the relay does) reveals nothing about the key.
@@ -22,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -126,6 +129,8 @@ func parseRelay(raw string) (*url.URL, error) {
 	switch {
 	case u.Hostname() == "":
 		return nil, errors.New("the relay address has no host name")
+	case !plainHost(u.Hostname()):
+		return nil, errors.New("the relay address contains characters that no address has")
 	case u.User != nil:
 		return nil, errors.New("the relay address must not contain a user name or password")
 	case u.Path != "" && u.Path != "/", u.RawQuery != "":
@@ -138,6 +143,18 @@ func parseRelay(raw string) (*url.URL, error) {
 		return nil, errors.New("the relay address must start with https://")
 	}
 	return nil, fmt.Errorf("unsupported relay address scheme %q", u.Scheme)
+}
+
+// plainHost allows ASCII host names and IP addresses. A link is somebody else's
+// text, and its host gets printed: anything more could hold terminal codes, or
+// letters that imitate another address.
+func plainHost(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return !strings.Contains(host, "%")
+	}
+	return !strings.ContainsFunc(host, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.')
+	})
 }
 
 func isLoopback(host string) bool {

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,11 +36,13 @@ type UI struct {
 	logStyle bool // stealth: flat unstyled lines that read as log output
 	bell     bool // ring the terminal bell when a line asks for it (mentions)
 	prompt   string
+	self     string // our own speaker key; our lines are set in a lighter weight
 
-	buf     []rune // current input line
+	buf     []rune // current input line; '\n' separates the lines of a paste
 	cur     int    // cursor position within buf
 	history [][]rune
-	histPos int // index into history while browsing; == len(history) when not
+	histPos int    // index into history while browsing; == len(history) when not
+	draft   []rune // the unsent line, set aside while browsing history
 
 	hidden        bool     // boss-mode: incoming messages are held, not shown
 	hiddenBuf     []string // lines held while hidden, replayed on restore
@@ -74,12 +77,16 @@ type UI struct {
 	Lines chan string
 }
 
+// Interrupt is what Lines delivers for Ctrl-C, which nobody can type as text.
+const Interrupt = "\x03"
+
 // Options configures New.
 type Options struct {
 	Prompt   string
-	Color    bool // colorize nicknames
-	LogStyle bool // stealth: flat unstyled lines that read as log output
-	Bell     bool // ring the terminal bell on bell-flagged lines
+	Color    bool   // colorize nicknames
+	LogStyle bool   // stealth: flat unstyled lines that read as log output
+	Bell     bool   // ring the terminal bell on bell-flagged lines
+	Self     string // the speaker key of our own messages
 }
 
 // New returns a UI bound to stdin/stdout. If stdin is a terminal it switches
@@ -93,6 +100,7 @@ func New(o Options) *UI {
 		logStyle:    o.LogStyle,
 		bell:        o.Bell,
 		prompt:      o.Prompt,
+		self:        o.Self,
 		colorAssign: make(map[string]int),
 		colorUse:    make(map[int]int),
 		Lines:       make(chan string, 16),
@@ -102,10 +110,23 @@ func New(o Options) *UI {
 		if st, err := term.MakeRaw(u.fd); err == nil {
 			u.raw = true
 			u.oldState = st
+			fmt.Fprint(u.out, bracketedPasteOn)
 		}
 	}
 	return u
 }
+
+// Terminal modes. With bracketed paste on, the terminal marks where pasted
+// text begins and ends, so its line breaks can be told from the Enter key. The
+// alternate screen is a second, blank screen without scrollback.
+const (
+	bracketedPasteOn  = "\x1b[?2004h"
+	bracketedPasteOff = "\x1b[?2004l"
+	altScreenOn       = "\x1b[?1049h"
+	altScreenOff      = "\x1b[?1049l"
+	clearScreen       = "\x1b[2J\x1b[H"
+	clearLine         = "\r\x1b[K"
+)
 
 // Restore puts the terminal back the way we found it. Safe to call twice and
 // from any goroutine.
@@ -113,6 +134,10 @@ func (u *UI) Restore() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.raw && u.oldState != nil {
+		if u.hidden {
+			fmt.Fprint(u.out, clearScreen, altScreenOff)
+		}
+		fmt.Fprint(u.out, clearLine, bracketedPasteOff)
 		_ = term.Restore(u.fd, u.oldState)
 		u.oldState = nil
 	}
@@ -147,7 +172,7 @@ func (u *UI) emit(line string, bell bool) {
 		fmt.Fprintln(u.out, line)
 		return
 	}
-	fmt.Fprint(u.out, "\r\x1b[K", line, "\r\n")
+	fmt.Fprint(u.out, clearLine, line, "\r\n")
 	u.drawLocked()
 }
 
@@ -159,24 +184,57 @@ func (u *UI) emit(line string, bell bool) {
 // outgrows the window, the view scrolls so the cursor stays visible — the
 // same behavior as readline.
 func (u *UI) drawLocked() {
-	if !u.raw {
+	if !u.raw || u.hidden {
 		return
 	}
-	avail := u.termWidth() - len([]rune(u.prompt)) - 1
-	if avail < 8 {
-		avail = 8
+	avail := max(u.termWidth()-cells([]rune(u.prompt))-1, 8)
+
+	// Walk back from the cursor, then forward, for as much as fits.
+	start, used := u.cur, 0
+	for start > 0 {
+		prev := u.before(start)
+		w := cells(u.buf[prev:start])
+		if used+w > avail {
+			break
+		}
+		start, used = prev, used+w
 	}
-	start := 0
-	if u.cur > avail {
-		start = u.cur - avail
+	end := u.cur
+	for end < len(u.buf) {
+		n, w := nextCluster(u.buf[end:])
+		if used+w > avail {
+			break
+		}
+		end, used = end+n, used+w
 	}
-	end := start + avail
-	if end > len(u.buf) {
-		end = len(u.buf)
+
+	line := clearLine + u.prompt + showBreaks(u.buf[start:end])
+	if u.cur < end {
+		// Retype the part before the cursor rather than step back over the
+		// part after it: terminals disagree on how wide some emoji are, and
+		// this way the cursor lands right whatever this one thinks.
+		line += "\r" + u.prompt + showBreaks(u.buf[start:u.cur])
 	}
-	fmt.Fprint(u.out, "\r\x1b[K", u.prompt, string(u.buf[start:end]))
-	if back := end - u.cur; back > 0 {
-		fmt.Fprintf(u.out, "\x1b[%dD", back)
+	fmt.Fprint(u.out, line)
+}
+
+// showBreaks renders input text, with a mark where a pasted line break is.
+func showBreaks(rs []rune) string {
+	return strings.ReplaceAll(string(rs), "\n", dimOn+"↵"+dimOff)
+}
+
+// before returns where the visible character that ends at pos begins.
+func (u *UI) before(pos int) int {
+	i := pos - 1
+	for i > 0 && continues(u.buf, i) {
+		i--
+	}
+	for { // more than one only in a run of flags, which pair up from the left
+		n, _ := nextCluster(u.buf[i:pos])
+		if i+n >= pos {
+			return i
+		}
+		i += n
 	}
 }
 
@@ -184,8 +242,12 @@ func (u *UI) drawLocked() {
 // cannot be determined. Queried per redraw, so window resizes self-correct on
 // the next keystroke or message.
 func (u *UI) termWidth() int {
-	if w, _, err := term.GetSize(u.fd); err == nil && w > 0 {
-		return w
+	// Windows only knows the size of the output. The input is for output that
+	// goes through another program, such as tee.
+	for _, fd := range []int{int(u.out.Fd()), u.fd} {
+		if w, _, err := term.GetSize(fd); err == nil && w > 0 {
+			return w
+		}
 	}
 	return 80
 }
@@ -202,6 +264,16 @@ func (u *UI) draw() {
 // startup banner uses it; chat traffic never does.
 func (u *UI) Plain(line string) {
 	u.emit(line, false)
+}
+
+// Block prints lead followed by text, wrapping text to the window beside lead.
+// Like Plain, it is for the start screen, and both may be styled.
+func (u *UI) Block(lead, text string) {
+	if u.raw {
+		indent := cells([]rune(lead))
+		text = strings.Join(wrapText(text, max(u.termWidth()-indent, minTextCols)), "\r\n"+strings.Repeat(" ", indent))
+	}
+	u.emit(lead+text, false)
 }
 
 // Interactive reports whether the UI drives a real terminal in raw mode
@@ -235,11 +307,37 @@ func (u *UI) Action(key, nick, text string, mention, bell bool) {
 
 // System prints a system notice.
 func (u *UI) System(text string) {
-	u.emit(u.format("", "·", text, true, false), false)
+	u.emit(u.format("", "", text, true, false), false)
 }
+
+const maxColored = 1000
 
 // nickCol is the fixed display width of the name column.
 const nickCol = 12
+
+// Message text starts after the time, the name column and the gutter (which log
+// style leaves out). Long messages wrap to stay right of that point. Besides
+// reading better, it is a safeguard: text that ran on at the left edge could be
+// padded to look like a separate message from somebody else.
+const (
+	textCol     = 8 + 1 + nickCol + 3
+	logTextCol  = 8 + 1 + nickCol + 2
+	minTextCols = 10
+)
+
+// layout splits text at its line breaks and wraps it to a column starting at
+// col. Captured output is not wrapped.
+func (u *UI) layout(text string, col int) []string {
+	lines := strings.Split(text, "\n")
+	if !u.raw {
+		return lines
+	}
+	var wrapped []string
+	for _, l := range lines {
+		wrapped = append(wrapped, wrapText(l, max(u.termWidth()-col, minTextCols))...)
+	}
+	return wrapped
+}
 
 // format lays out one display line.
 //
@@ -249,37 +347,73 @@ const nickCol = 12
 // assigned color with -color), and a dim │ gutter runs between names and
 // messages, forming a clean vertical seam down the screen. System notices are
 // dimmed whole so real chat stands out; mention-flagged messages are bolded
-// so lines that name the user stand out further. Log style (stealth) keeps
-// the flat, unstyled layout that passes for logger output.
+// so lines that name the user stand out further. Notices have neither a name nor
+// the │, which every message has, so nobody can make a message look like one. Long messages wrap inside
+// their column. Log style (stealth) keeps the unstyled layout that passes for
+// logger output.
+//
+// A system notice may contain line breaks; no other text ever does, because
+// proto.Sanitize removes them.
 //
 // Callers must not hold mu for non-system lines: color assignment locks it.
 func (u *UI) format(key, nick, text string, system, mention bool) string {
 	ts := time.Now().Format("15:04:05")
-	name := proto.ClampRunes(nick, nickCol)
-	pad := strings.Repeat(" ", nickCol-len([]rune(name)))
+	name := fit(nick, nickCol)
+	pad := strings.Repeat(" ", nickCol-cells([]rune(name)))
+	// How much further right the text starts on a terminal that shows this name
+	// wider than expected. Zero but for joined emoji and the like.
+	extra := widest([]rune(name)) - cells([]rune(name))
 	if u.logStyle {
-		return ts + " " + name + pad + " " + text
+		// A colon plays the part of the │: names have one, notices don't.
+		colon := ":"
+		if system || nick == "*" {
+			colon = " "
+		}
+		return ts + " " + name + colon + pad + " " +
+			strings.Join(u.layout(text, logTextCol+extra), lineEnd(u.raw)+strings.Repeat(" ", logTextCol))
 	}
+
+	lines := u.layout(text, textCol+extra)
+	blank := strings.Repeat(" ", textCol-2)
 	if system {
-		return u.sgr("2", ts+" "+pad+name+" │ "+text)
+		for i, l := range lines {
+			lead := strings.Repeat(" ", textCol)
+			if i == 0 {
+				lead = ts + lead[len(ts):]
+			}
+			lines[i] = u.sgr("2", lead+l)
+		}
+		return strings.Join(lines, lineEnd(u.raw))
 	}
-	styled := u.sgr("1", name)
+
+	styled := name
 	if u.color {
 		styled = u.sgr(strconv.Itoa(u.colorFor(key, nick)), name)
+	} else if key != u.self {
+		styled = u.sgr("1", name)
 	}
 	// Linkify only on a real terminal, so captured/piped output stays plain
 	// (same contract as sgr). Runs after the body is sanitized upstream, so
 	// the OSC 8 escapes are generated locally, never carried on the wire.
 	if u.raw {
 		if spans := findURLs(text); len(spans) > 0 {
-			text = renderLinkSpans(text, spans)
 			u.setLastLink(spans[len(spans)-1].href)
 		}
+		for i, l := range lines {
+			lines[i] = renderLinkSpans(l, findURLs(l)) // wrapping never splits a link
+		}
 	}
-	if mention {
-		text = u.sgr("1", text)
+	for i, l := range lines {
+		if mention {
+			l = u.sgr("1", l)
+		}
+		lead := u.sgr("2", blank+"│")
+		if i == 0 {
+			lead = u.sgr("2", ts) + " " + pad + styled + " " + u.sgr("2", "│")
+		}
+		lines[i] = lead + " " + l
 	}
-	return u.sgr("2", ts) + " " + pad + styled + " " + u.sgr("2", "│") + " " + text
+	return strings.Join(lines, lineEnd(u.raw))
 }
 
 // sgr wraps text in an ANSI SGR attribute when driving a real terminal, and
@@ -303,6 +437,9 @@ var palette = [...]int{31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96}
 // across machines when there's no contention, and match pre-registry builds),
 // takes the nearest free slot after it when the preferred one is held, and
 // only when every slot is occupied shares the least-crowded one.
+//
+// Beyond maxColored speakers, more than a real room has, new ones are not
+// remembered, so that inventing speakers can't use up memory.
 func (u *UI) colorFor(key, nick string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -310,6 +447,9 @@ func (u *UI) colorFor(key, nick string) int {
 		return c
 	}
 	start := hashIdx(nick)
+	if len(u.colorAssign) >= maxColored {
+		return palette[start]
+	}
 	best, bestUse := start, int(^uint(0)>>1)
 	for i := range palette {
 		idx := (start + i) % len(palette)
@@ -356,18 +496,20 @@ func (u *UI) setLastLink(href string) {
 }
 
 // OpenLastLink launches the most recently shown chat link in the default
-// browser and returns it. ok is false when no link has appeared yet (or the
-// stored value isn't an http/https URL). The launch is best-effort and
-// detached — a failure to spawn the opener is not surfaced.
-func (u *UI) OpenLastLink() (url string, ok bool) {
+// browser, and says what happened. Only http and https links are ever opened.
+func (u *UI) OpenLastLink() {
 	u.mu.Lock()
 	link := u.lastLink
 	u.mu.Unlock()
-	if url, ok = openableURL(link); !ok {
-		return "", false
+	url, ok := openableURL(link)
+	switch {
+	case !ok:
+		u.System("no link yet: Ctrl-O or /open opens the last one shared")
+	case openBrowser(url) != nil:
+		u.System("couldn't open a browser here. The link is " + url)
+	default:
+		u.System("opening " + url)
 	}
-	_ = openBrowser(url)
-	return url, true
 }
 
 // hashIdx maps a nickname to its preferred palette slot (FNV-1a — the same
@@ -385,6 +527,10 @@ func hashIdx(s string) int {
 // ToggleBoss hides the chat behind the decoy build output, or restores it.
 // Restoring replays every line that arrived while hidden (from the bounded
 // in-memory buffer), so a quick Ctrl-B no longer costs you the conversation.
+//
+// The decoy goes on the alternate screen, which keeps the chat out of reach of
+// scrolling and brings it back as it was. Clearing before switching back covers
+// the few terminals that have only one screen.
 func (u *UI) ToggleBoss() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -392,20 +538,26 @@ func (u *UI) ToggleBoss() {
 		u.hidden = true
 		u.hiddenBuf = nil
 		u.hiddenDropped = 0
-		fmt.Fprint(u.out, "\x1b[2J\x1b[H")
+		if u.raw {
+			fmt.Fprint(u.out, altScreenOn)
+		}
+		fmt.Fprint(u.out, clearScreen)
 		printDecoy(u.out, u.raw)
 		return
 	}
 	u.hidden = false
-	fmt.Fprint(u.out, "\x1b[2J\x1b[H")
+	fmt.Fprint(u.out, clearScreen)
+	if u.raw {
+		fmt.Fprint(u.out, altScreenOff, clearLine)
+	}
 	end := lineEnd(u.raw)
 	if n := len(u.hiddenBuf); n > 0 {
-		note := fmt.Sprintf("while hidden, %d message(s) arrived:", n+u.hiddenDropped)
+		note := "while you were hidden:"
 		if u.hiddenDropped > 0 {
-			note += fmt.Sprintf(" (showing the last %d)", n)
+			note = fmt.Sprintf("while you were hidden (the last %d of %d lines):", n, n+u.hiddenDropped)
 		}
 		// System line: safe to format while holding mu (no color assignment).
-		fmt.Fprint(u.out, u.format("", "·", note, true, false), end)
+		fmt.Fprint(u.out, u.format("", "", note, true, false), end)
 		for _, line := range u.hiddenBuf {
 			fmt.Fprint(u.out, line, end)
 		}
@@ -431,64 +583,120 @@ func (u *UI) Run() {
 	}
 
 	u.draw()
+	runes := make(chan rune, 1024)
+	go u.readRunes(runes)
+	keys := keyDecoder{in: runes}
+	for {
+		k, ok := keys.next()
+		if !ok {
+			return
+		}
+		// While hidden, a key restores the screen and does nothing else.
+		// Arrows don't count: many terminals send them for the scroll wheel,
+		// and brushing that must not bring the chat back.
+		if u.isHidden() {
+			if k.code != keyUp && k.code != keyDown {
+				u.ToggleBoss()
+			}
+			continue
+		}
+		if quit := u.press(k); quit {
+			if k.r == 3 {
+				u.Lines <- Interrupt
+			} else {
+				u.Lines <- "/quit"
+			}
+			return
+		}
+	}
+}
+
+// readRunes feeds terminal input to the key decoder until input ends.
+func (u *UI) readRunes(out chan<- rune) {
+	defer close(out)
 	for {
 		r, _, err := u.in.ReadRune()
 		if err != nil {
 			return
 		}
+		out <- r
+	}
+}
 
-		// Any keystroke while hidden restores the screen and is swallowed.
-		if u.isHidden() {
-			u.ToggleBoss()
-			continue
+// press acts on one key; it returns true to quit.
+func (u *UI) press(k key) (quit bool) {
+	// Anything but another Tab ends a completion-cycling session.
+	if k.code != keyRune || k.r != '\t' {
+		u.compActive = false
+	}
+	switch k.code {
+	case keyUp:
+		u.historyPrev()
+	case keyDown:
+		u.historyNext()
+	case keyLeft:
+		u.edit(func() {
+			if u.cur > 0 {
+				u.cur = u.before(u.cur)
+			}
+		})
+	case keyRight:
+		u.edit(func() { u.cur = u.after(u.cur) })
+	case keyWordLeft:
+		u.edit(func() { u.cur = u.wordStart(u.cur) })
+	case keyWordRight:
+		u.edit(func() { u.cur = u.wordEnd(u.cur) })
+	case keyHome:
+		u.edit(func() { u.cur = 0 })
+	case keyEnd:
+		u.edit(func() { u.cur = len(u.buf) })
+	case keyDelete:
+		u.edit(func() { u.cut(u.cur, u.after(u.cur)) })
+	case keyPaste:
+		u.paste(k.text)
+	case keyRune:
+		return u.pressRune(k.r)
+	}
+	return false
+}
+
+func (u *UI) pressRune(r rune) (quit bool) {
+	switch r {
+	case '\t':
+		u.complete()
+	case '\r', '\n':
+		u.commit()
+	case 3: // Ctrl-C
+		return true
+	case 4: // Ctrl-D quits on an empty line, and otherwise deletes forward
+		if len(u.buf) == 0 {
+			return true
 		}
-
-		// Anything but another Tab ends a completion-cycling session.
-		if r != '\t' {
-			u.compActive = false
-		}
-
-		switch r {
-		case '\t':
-			u.complete()
-		case '\r', '\n':
-			u.commit()
-		case 3: // Ctrl-C
-			u.Lines <- "/quit"
-			return
-		case 4: // Ctrl-D on an empty line quits
-			if len(u.buf) == 0 {
-				u.Lines <- "/quit"
-				return
-			}
-		case 127, 8: // Backspace
-			u.backspace()
-		case 21: // Ctrl-U — clear line
-			u.setLine(nil)
-		case 23: // Ctrl-W — delete previous word
-			u.deleteWord()
-		case 12: // Ctrl-L — clear screen
-			u.ClearScreen()
-		case 2: // Ctrl-B — instant boss key
-			u.ToggleBoss()
-		case 15: // Ctrl-O — open the most recent link
-			if url, ok := u.OpenLastLink(); ok {
-				u.System("opening " + url)
-			} else {
-				u.System("no link yet — Ctrl-O / /open opens the last one shared")
-			}
-		case 1: // Ctrl-A — home
-			u.moveTo(0)
-		case 5: // Ctrl-E — end
-			u.moveTo(len(u.buf))
-		case 27: // ESC — arrow keys and friends
-			u.handleEscape()
-		default:
-			if r >= 0x20 && r != 0x7f {
-				u.insert(r)
-			}
+		u.edit(func() { u.cut(u.cur, u.after(u.cur)) })
+	case 127, 8: // Backspace
+		u.edit(u.backspace)
+	case 21: // Ctrl-U — clear line
+		u.edit(func() { u.cut(0, len(u.buf)) })
+	case 11: // Ctrl-K — clear from the cursor to the end
+		u.edit(func() { u.cut(u.cur, len(u.buf)) })
+	case 23: // Ctrl-W — delete previous word
+		u.edit(func() { u.cut(u.wordStart(u.cur), u.cur) })
+	case 12: // Ctrl-L — clear screen
+		u.ClearScreen()
+	case 2: // Ctrl-B — instant boss key
+		u.ToggleBoss()
+	case 15: // Ctrl-O — open the most recent link
+		u.OpenLastLink()
+	case 1: // Ctrl-A — home
+		u.edit(func() { u.cur = 0 })
+	case 5: // Ctrl-E — end
+		u.edit(func() { u.cur = len(u.buf) })
+	default:
+		if r >= 0x20 && r != 0x7f {
+			u.edit(func() { u.insert([]rune{r}) })
 		}
 	}
+	return false
 }
 
 func (u *UI) isHidden() bool {
@@ -497,9 +705,13 @@ func (u *UI) isHidden() bool {
 	return u.hidden
 }
 
-// maxHistory bounds the input history so a long-lived session can't grow
-// memory without limit.
-const maxHistory = 200
+// Limits that keep a long-lived session, or a stray paste, from growing without
+// bound. Input longer than one message is split when it is sent.
+const (
+	maxHistory    = 200
+	maxInput      = 4000 // characters on the input line
+	maxInputLines = 100  // lines in one paste
+)
 
 func (u *UI) commit() {
 	u.mu.Lock()
@@ -511,6 +723,7 @@ func (u *UI) commit() {
 		}
 	}
 	u.histPos = len(u.history)
+	u.draft = nil
 	u.buf = u.buf[:0]
 	u.cur = 0
 	u.drawLocked()
@@ -518,41 +731,101 @@ func (u *UI) commit() {
 	u.Lines <- line
 }
 
-func (u *UI) insert(r rune) {
+// edit changes the input line under the lock and repaints it.
+func (u *UI) edit(change func()) {
 	u.mu.Lock()
-	if len(u.buf) < proto.MaxBodyRunes {
-		u.buf = append(u.buf, 0)
-		copy(u.buf[u.cur+1:], u.buf[u.cur:])
-		u.buf[u.cur] = r
-		u.cur++
-	}
+	defer u.mu.Unlock()
+	change()
 	u.drawLocked()
-	u.mu.Unlock()
 }
 
+// The helpers below change or read the input line. Callers hold mu.
+
+// insert puts rs at the cursor, as far as it fits, and reports if all of it did.
+func (u *UI) insert(rs []rune) (all bool) {
+	room := max(maxInput-len(u.buf), 0)
+	if all = len(rs) <= room; !all {
+		rs = rs[:room]
+	}
+	u.buf = slices.Insert(u.buf, u.cur, rs...)
+	u.cur += len(rs)
+	return all
+}
+
+func (u *UI) cut(from, to int) {
+	u.buf = slices.Delete(u.buf, from, to)
+	u.cur = from
+}
+
+// backspace removes a whole emoji, but only the last mark of a letter built
+// from several, which is how scripts such as Hindi are corrected.
 func (u *UI) backspace() {
-	u.mu.Lock()
-	if u.cur > 0 {
-		u.buf = append(u.buf[:u.cur-1], u.buf[u.cur:]...)
-		u.cur--
+	if u.cur == 0 {
+		return
 	}
-	u.drawLocked()
-	u.mu.Unlock()
+	from := u.before(u.cur)
+	if cells(u.buf[from:u.cur]) < 2 {
+		from = u.cur - 1
+	}
+	u.cut(from, u.cur)
 }
 
-func (u *UI) deleteWord() {
-	u.mu.Lock()
-	i := u.cur
-	for i > 0 && u.buf[i-1] == ' ' {
-		i--
+// after returns where the visible character that starts at pos ends.
+func (u *UI) after(pos int) int {
+	if pos >= len(u.buf) {
+		return len(u.buf)
 	}
-	for i > 0 && u.buf[i-1] != ' ' {
-		i--
+	n, _ := nextCluster(u.buf[pos:])
+	return pos + n
+}
+
+func isGap(r rune) bool { return r == ' ' || r == '\n' }
+
+func (u *UI) wordStart(pos int) int {
+	for pos > 0 && isGap(u.buf[pos-1]) {
+		pos--
 	}
-	u.buf = append(u.buf[:i], u.buf[u.cur:]...)
-	u.cur = i
-	u.drawLocked()
-	u.mu.Unlock()
+	for pos > 0 && !isGap(u.buf[pos-1]) {
+		pos--
+	}
+	return pos
+}
+
+func (u *UI) wordEnd(pos int) int {
+	for pos < len(u.buf) && isGap(u.buf[pos]) {
+		pos++
+	}
+	for pos < len(u.buf) && !isGap(u.buf[pos]) {
+		pos++
+	}
+	return pos
+}
+
+// paste puts pasted text on the input line. Line breaks are kept but never
+// send anything: pasting into the wrong window should not be a disaster.
+func (u *UI) paste(text string) {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = strings.ReplaceAll(text, "\t", "    ")
+	lines := strings.Split(strings.Trim(text, "\n"), "\n")
+	all := len(lines) <= maxInputLines
+	if !all {
+		lines = lines[:maxInputLines]
+	}
+	for i, l := range lines {
+		lines[i] = proto.Sanitize(l)
+	}
+	u.edit(func() {
+		if !u.insert([]rune(strings.Join(lines, "\n"))) {
+			all = false
+		}
+	})
+	if len(lines) > 1 {
+		u.System(fmt.Sprintf("pasted %d lines: Enter sends them, Ctrl-U clears them", len(lines)))
+	}
+	if !all {
+		u.System(fmt.Sprintf("that was too much to paste at once, so only the start is here (up to %d characters or %d lines)", maxInput, maxInputLines))
+	}
 }
 
 // ---- tab completion ----------------------------------------------------------
@@ -578,7 +851,7 @@ func (u *UI) complete() {
 	}
 
 	start := u.cur
-	for start > 0 && u.buf[start-1] != ' ' {
+	for start > 0 && !isGap(u.buf[start-1]) {
 		start--
 	}
 	if start == u.cur {
@@ -621,108 +894,44 @@ func (u *UI) applyCompletionLocked() {
 	u.drawLocked()
 }
 
-func (u *UI) setLine(rs []rune) {
-	u.mu.Lock()
-	u.buf = append(u.buf[:0], rs...)
-	u.cur = len(u.buf)
-	u.drawLocked()
-	u.mu.Unlock()
-}
-
-func (u *UI) moveTo(pos int) {
-	u.mu.Lock()
-	if pos < 0 {
-		pos = 0
-	}
-	if pos > len(u.buf) {
-		pos = len(u.buf)
-	}
-	u.cur = pos
-	u.drawLocked()
-	u.mu.Unlock()
-}
-
 // ClearScreen wipes the terminal and redraws the input line.
 func (u *UI) ClearScreen() {
 	u.mu.Lock()
-	fmt.Fprint(u.out, "\x1b[2J\x1b[H")
+	fmt.Fprint(u.out, clearScreen)
 	u.drawLocked()
 	u.mu.Unlock()
-}
-
-// handleEscape parses the common CSI sequences for arrow/Home/End/Delete.
-func (u *UI) handleEscape() {
-	b1, _, err := u.in.ReadRune()
-	if err != nil {
-		return
-	}
-	if b1 != '[' && b1 != 'O' {
-		return
-	}
-	b2, _, err := u.in.ReadRune()
-	if err != nil {
-		return
-	}
-	switch b2 {
-	case 'A': // up
-		u.historyPrev()
-	case 'B': // down
-		u.historyNext()
-	case 'C': // right
-		u.moveTo(u.cur + 1)
-	case 'D': // left
-		u.moveTo(u.cur - 1)
-	case 'H': // home
-		u.moveTo(0)
-	case 'F': // end
-		u.moveTo(len(u.buf))
-	case '1', '3', '4', '7', '8': // extended: consume up to the trailing '~'
-		for {
-			r, _, err := u.in.ReadRune()
-			if err != nil || r == '~' {
-				break
-			}
-		}
-		switch b2 {
-		case '1', '7':
-			u.moveTo(0)
-		case '4', '8':
-			u.moveTo(len(u.buf))
-		case '3': // delete key
-			u.mu.Lock()
-			if u.cur < len(u.buf) {
-				u.buf = append(u.buf[:u.cur], u.buf[u.cur+1:]...)
-			}
-			u.drawLocked()
-			u.mu.Unlock()
-		}
-	}
 }
 
 func (u *UI) historyPrev() {
-	u.mu.Lock()
-	if u.histPos > 0 {
+	u.edit(func() {
+		if u.histPos == 0 {
+			return
+		}
+		if u.histPos == len(u.history) {
+			u.draft = slices.Clone(u.buf) // Down brings it back
+		}
 		u.histPos--
-		u.buf = append(u.buf[:0], u.history[u.histPos]...)
-		u.cur = len(u.buf)
-	}
-	u.drawLocked()
-	u.mu.Unlock()
+		u.show(u.history[u.histPos])
+	})
 }
 
 func (u *UI) historyNext() {
-	u.mu.Lock()
-	if u.histPos < len(u.history) {
-		u.histPos++
+	u.edit(func() {
 		if u.histPos == len(u.history) {
-			u.buf = u.buf[:0]
-		} else {
-			u.buf = append(u.buf[:0], u.history[u.histPos]...)
+			return
 		}
-		u.cur = len(u.buf)
-	}
-	u.drawLocked()
-	u.mu.Unlock()
+		if u.histPos++; u.histPos == len(u.history) {
+			u.show(u.draft)
+		} else {
+			u.show(u.history[u.histPos])
+		}
+	})
+}
+
+// show replaces the input line. Caller holds mu.
+func (u *UI) show(rs []rune) {
+	u.buf = append(u.buf[:0], rs...)
+	u.cur = len(u.buf)
 }
 
 func lineEnd(raw bool) string {

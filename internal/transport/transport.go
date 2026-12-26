@@ -28,6 +28,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,10 +106,16 @@ func Open(o Options) (*Transport, error) {
 		o.TTL = 255
 	}
 
+	if o.Iface != "" {
+		if _, err := net.InterfaceByName(o.Iface); err != nil {
+			return nil, fmt.Errorf("there is no network interface called %q (this computer has: %s)", o.Iface, strings.Join(interfaceNames(), ", "))
+		}
+	}
+
 	lc := net.ListenConfig{Control: reuseControl}
 	uc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf("0.0.0.0:%d", chatPort))
 	if err != nil {
-		return nil, fmt.Errorf("bind udp/%d: %w", chatPort, err)
+		return nil, fmt.Errorf("bind udp/%d: %w\n(is another program using the port, or is the network down?)", chatPort, err)
 	}
 	if u, ok := uc.(*net.UDPConn); ok {
 		_ = u.SetReadBuffer(1 << 20) // ride out bursts without kernel drops
@@ -255,6 +262,16 @@ func usableInterfaces(pinned string) (candidates, send []net.Interface) {
 		send = candidates // loopback-only host (offline): still works locally
 	}
 	return candidates, send
+}
+
+// interfaceNames lists the interfaces -iface could sensibly name.
+func interfaceNames() []string {
+	candidates, _ := usableInterfaces("")
+	names := make([]string, len(candidates))
+	for i, ifi := range candidates {
+		names[i] = ifi.Name
+	}
+	return names
 }
 
 func hasIPv4(ifi net.Interface) bool {

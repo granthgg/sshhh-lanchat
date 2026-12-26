@@ -129,7 +129,7 @@ func TestBossReplay(t *testing.T) {
 	}
 	out := string(data)
 	for _, want := range []string{
-		"while hidden, 2 message(s) arrived:",
+		"while you were hidden:",
 		"first while hidden",
 		"second while hidden",
 	} {
@@ -162,7 +162,7 @@ func TestBossReplayCapped(t *testing.T) {
 	}
 	data, _ := os.ReadFile(f.Name())
 	out := string(data)
-	if !strings.Contains(out, "507 message(s)") || !strings.Contains(out, "showing the last 500") {
+	if !strings.Contains(out, "the last 500 of 507 lines") {
 		t.Fatalf("cap note missing or wrong:\n%.200s", out)
 	}
 }

@@ -25,14 +25,14 @@ cmd/lanchat/          CLI entry point — flags, usage, key resolution, wiring
 internal/
   chat/               composition root: builds a session and runs the loops
   crypto/             key derivation + AES-256-GCM wire framing
-  proto/              Msg record, seq numbers, dedup, bounded encoding, mentions
+  proto/              Msg record, replay guard, splitting, mentions
   roster/             presence tracking (who is here right now)
   transport/          UDP multicast + directed broadcast, interface tracking
   invite/             internet rooms: link format, room id + key derivation
   relay/              internet rooms: WebSocket client, reconnect, pacing
   ui/                 raw-mode line editor with Tab completion, thread-safe
                       printer, attention bell, boss-key decoy + replay buffer,
-                      OSC 8 link rendering
+                      OSC 8 link rendering, key decoding, cell-width wrapping
 relay/                the relay server, a Cloudflare Worker (JavaScript)
 ```
 
@@ -58,8 +58,9 @@ graph TD
 **Sending** a line typed by the user:
 
 ```
-UI.commit → chat.handleLine (sanitize + rune/byte clamp) → proto.Msg
-          → Msg.EncodeBounded (JSON ≤ 1200 B, body trimmed to fit)
+UI.commit → chat.handleLine → chat.post (one message per pasted line)
+          → proto.Sanitize → Msg.SplitBody (pieces that fit JSON ≤ 1200 B)
+          → Msg.EncodeBounded
           → crypto.Seal (AES-256-GCM)
           → transport.Send (multicast on every interface
                             + directed broadcast per subnet)
@@ -70,16 +71,19 @@ can never be truncated into a silent decrypt failure):
 
 ```
 transport.Read → crypto.Open ─(wrong key)─▶ dropped
-              → json.Unmarshal → drop own echo (by instance id)
-              → proto.Dedup.FirstSeen ─(duplicate)─▶ dropped
+              → json.Unmarshal → drop own echo (a frame we remember sending)
+              → proto.ReplayGuard ─(duplicate or too old)─▶ dropped
               → roster.Seen (presence, rename detection)
               → proto.Sanitize + clamp → UI.Chat / UI.Action
 ```
 
 Duplicates are expected and normal: each message is sent over multicast on
 every usable interface **and** as a directed-broadcast copy per subnet, and a
-host may receive on several interfaces. `proto.Dedup` keys on
-`(instance-id, sequence-number)` so each logical message is shown exactly once.
+host may receive on several interfaces. `proto.ReplayGuard` recognizes a copy by
+a hash of the encrypted frame, so each message is shown exactly once. It doesn't
+go by the sender and sequence number written inside: anyone in the room could put
+somebody else's there, and have that person's next messages dropped as copies.
+(The sequence number is still sent, because versions up to 2.7.0 rely on it.)
 
 ## Wire format
 
@@ -107,6 +111,33 @@ magic (4 bytes) │ nonce (12 bytes) │ AES-256-GCM ciphertext + tag
   frame overhead that is comfortably inside the 1472-byte UDP payload of a
   1500-MTU network. Fragmented UDP is the first casualty on real-world Wi-Fi,
   so this bound is what keeps long messages deliverable.
+
+- **Length says little.** `proto.Pad` rounds the JSON up to a multiple of 256
+  bytes with trailing spaces, which JSON parsers ignore, so older versions read
+  padded frames too. A heartbeat and a short message have the same size.
+
+## Untrusted text
+
+Everything in a frame was written by somebody else, and holding the room key
+doesn't make them honest. These keep a message from posing as something else:
+
+- `proto.Sanitize` drops control codes (C0, C1) and direction overrides.
+- `chat.CleanNick` removes characters that show as blank or as a bar, and requires
+  something visible. `lookAlike` finds names that differ only in letters that look
+  the same.
+- Notices have neither a name nor the `│` (in stealth mode `:`) that every message
+  has.
+- `ui.wrapText` keeps text right of the name column. It counts the most cells a
+  terminal is likely to use (`widest`), because padding a message until it wraps at the
+  left edge could otherwise fake a whole line from someone else. Only a link may
+  run past the edge, and `urlRe` ends a link at anything that looks blank. (Not
+  covered: terminals set to show ambiguous-width characters as double.)
+- `chat.showForged` warns when a message arrives under our own identity that we
+  didn't send.
+
+And these bound what a flood can cost: frames over 2 KB are ignored, the roster,
+the replay memory and the color table have fixed limits, and joins are answered at
+most once every 2 seconds, however many arrive.
 
 ## Network resilience
 
@@ -139,22 +170,30 @@ key     = HKDF-SHA256(secret, info "lanchat-net-v1|key")    → never leaves the
 ```
 
 - **Why a fragment.** Browsers and HTTP clients don't send the part after `#`,
-  so opening the link in a browser doesn't reveal the secret to the relay. The
-  page shown there has a Content-Security-Policy that blocks all requests.
+  so opening the link in a browser doesn't send the secret to the relay, and the
+  page shown there has a Content-Security-Policy that blocks all requests. That
+  protects against mistakes, not against a relay that was taken over: it could
+  serve another page, which reads the fragment. `lanchat join` never loads a page.
 - **No open rooms.** A LAN room without a passphrase has a key derived from its
   name, which is fine on trusted Wi-Fi and not on the internet. Here the secret
   is always random, and LAN flags such as `-k` are refused rather than ignored.
 - **Replay protection.** A relay can't forge messages but could resend old ones.
   Internet messages carry their send time (`ts`, inside the encryption).
   `proto.ReplayGuard` refuses anything over 5 minutes from the local clock and
-  tracks the last 64 sequence numbers per sender. LAN frames have no `ts`, so
-  their wire format is unchanged.
+  remembers every frame for at least 10. Someone who just joined can still be shown
+  a recording less than 5 minutes old, which is why a late message says when it was
+  sent. Private LAN rooms do the same,
+  but still accept frames without a `ts`, which is what versions up to 2.7.0 send
+  there. Open LAN rooms have no `ts`: anyone can write to them anyway.
 - **Reconnect.** `relay.Client` pings every 25 s, and after a drop retries with
   backoff from 1 to 30 s. `chat` then sends a `join`, which refills everyone's
-  roster. Sends fail while offline, and the UI says so. Only frames already accepted
-  just before a drop may still go out after it.
+  roster. Sends fail while offline, and the UI says so. Frames sent since the last
+  answered ping may have been lost in the drop, so they are sent again (up to 50,
+  at most 2 minutes old by the wall clock, which unlike the
+  monotonic one counts sleep). Peers that did get them drop them as replays.
 - **Pacing.** The relay disconnects anyone above 10 frames/s (burst 100). The
   client holds itself to half that, so pasting a lot of text is slow, not fatal.
+  `/quit` waits for what is still queued; Ctrl-C and closing the window drop it.
 - **Slower presence.** Heartbeats are 30 s with a 75 s timeout, and stop while
   the room is empty, because each one counts toward the relay's daily allowance.
   The WebSocket pings above don't count.
@@ -178,10 +217,14 @@ A running session has five long-lived goroutines plus the main loop:
 | `relay.Client.run`  | keeps the relay connection up, with a reader, a writer and a pinger (internet) |
 | main loop        | ranges over `ui.Lines`, handles input & commands  |
 
-(plus a short-lived jittered goroutine per received join — see Presence).
+(plus at most one short-lived goroutine that answers joins — see Presence).
 
 The `ui` package funnels **every** terminal write through a single mutex, so the
-input editor and asynchronous incoming messages never interleave on screen.
+input editor and asynchronous incoming messages never interleave on screen. A
+small goroutine reads runes from stdin so that `keyDecoder` can tell a lone Esc
+from an escape sequence by time, and always reads a sequence to its end. Text is
+measured in terminal cells, not runes (`width.go`), so wide characters don't
+break the input line or the columns. `widetable.go` holds the Unicode data.
 `transport` guards its interface lists with a mutex, since sends and re-scans
 race. Cleanup (`chat.shutdown`) is guarded by a `sync.Once` and is safe to
 trigger from a signal (SIGINT/SIGTERM/SIGHUP), an EOF, or `/quit`; it never
@@ -199,7 +242,7 @@ Two refinements keep the roster feeling instant:
 - **Join pong.** On receiving a `join`, every peer answers with one ping after
   a random 100–400 ms delay, so a newcomer's `/who` is accurate within ~½ s
   instead of one heartbeat interval. The jitter prevents a reply storm in a
-  full room.
+  full room. Answers keep 2 s apart, and one serves everyone who joined meanwhile.
 - **Rename detection.** `roster.Seen` returns the previously known nickname;
   when it differs, the client announces "alice is now alicia" — so `/nick` is
   visible to everyone, not just the person renaming.
@@ -210,14 +253,17 @@ Unit tests live beside the code they cover:
 
 - `internal/crypto` — seal/open round-trip, and the critical property that a
   frame for one room/passphrase cannot be opened under another.
-- `internal/proto` — dedup semantics, the control-character sanitizer,
-  rune-boundary-safe byte clamping, the size-bounded encoder (budget,
-  validity, no HTML escaping), and whole-word mention matching.
+- `internal/proto` — the replay guard (repeats, age, bounded memory), the control-character sanitizer,
+  rune-boundary-safe byte clamping, lossless splitting of long text that keeps
+  links whole, the
+  size-bounded encoder (budget, validity, no HTML escaping), and whole-word
+  mention matching.
 - `internal/roster` — join/rename/leave/expire semantics and stable ordering.
 - `internal/transport` — deterministic room→group mapping, reserved-group
   avoidance, and directed-broadcast address math.
-- `internal/ui` — Tab-completion mechanics (suffixes, cycling, mid-line
-  tails), the boss-mode replay buffer (held lines, silence, cap),
+- `internal/ui` — key decoding (nothing left over, nothing swallowed), editing,
+  pasting, wrapping and the one-row input line on random text, Tab-completion
+  mechanics (suffixes, cycling, mid-line tails), the boss-mode replay buffer (held lines, silence, cap),
   speaker-color assignment (distinct while slots last, stable across renames,
   released on leave), and link handling (URL detection and punctuation
   trimming, OSC 8 rendering, the http(s)-only open gate, and the raw-mode-only
@@ -225,11 +271,12 @@ Unit tests live beside the code they cover:
 - `internal/invite` — link round-trips, tolerance for messy pastes, rejection of
   damaged links, fixed derivation vectors, and that the room URL leaks nothing.
 - `internal/relay` — delivery, reconnect, dead-connection detection, flushing the
-  goodbye, error messages, and staying under the relay's rate limit. Set
+  queue, error messages, and staying under the relay's rate limit. Set
   `LANCHAT_TEST_RELAY` to also run against a real relay.
 - `relay/test` — the relay itself in Cloudflare's local runtime: fan-out, room
   isolation, limits, and the invite page's security headers (`npm test`).
-- `internal/chat` — replay refusal in internet rooms, completion filtering, command-candidate rules, /snooze
+- `internal/chat` — replay refusal, a hostile person in the room (`hostile_test.go`:
+  forged senders, floods, oversized frames, deceptive names), completion filtering, command-candidate rules, /snooze
   duration parsing/formatting, and the bell-snooze replace-and-expire
   semantics.
 

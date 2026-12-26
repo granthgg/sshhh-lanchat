@@ -26,6 +26,7 @@ type fakeRelay struct {
 	mu     sync.Mutex
 	conns  map[*websocket.Conn]bool
 	refuse int // when non-zero, answer connections with this status
+	lose   int // drop the sender instead of passing on this many frames
 }
 
 func newFakeRelay(t *testing.T) *fakeRelay {
@@ -63,6 +64,11 @@ func (r *fakeRelay) serve(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		r.mu.Lock()
+		if r.lose > 0 {
+			r.lose--
+			r.mu.Unlock()
+			return
+		}
 		for peer := range r.conns {
 			if peer != conn {
 				_ = peer.Write(context.Background(), kind, data)
@@ -231,6 +237,115 @@ func TestCloseFlushesQueue(t *testing.T) {
 	}
 	if _, _, err := a.Read(make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Read after Close = %v, want net.ErrClosed", err)
+	}
+}
+
+// A message whose connection breaks before it is passed on must still arrive,
+// once the sender is back. This happens in silence: nobody sees an error.
+func TestLostFrameIsSentAgain(t *testing.T) {
+	r := newFakeRelay(t)
+	a, states := connect(t, r.URL)
+	b, _ := connect(t, r.URL)
+	r.waitPeers(t, 2)
+	r.mu.Lock()
+	r.lose = 3 // the first attempt and two more
+	r.mu.Unlock()
+	if err := a.Send([]byte("important")); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		waitState(t, states, false)
+		waitState(t, states, true)
+	}
+	if got := read(t, b); got != "important" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// Once the relay has answered a ping, what came before it is not sent again.
+func TestConfirmedFramesAreForgotten(t *testing.T) {
+	c := &Client{}
+	first, second, third := newSent([]byte("1")), newSent([]byte("2")), newSent([]byte("3"))
+	for _, f := range []*sent{first, second, third} {
+		c.track(f)
+	}
+	c.wrote(first)
+	time.Sleep(2 * time.Millisecond)
+	pinged := time.Now()
+	time.Sleep(2 * time.Millisecond)
+	c.wrote(second)
+	c.confirm(pinged)
+	if got := c.resend(); len(got) != 2 || got[0] != second || got[1] != third {
+		t.Fatalf("%d frames left, want the second and third", len(got))
+	}
+	second.queued = second.queued.Add(-resendAge - time.Second) // too old to be accepted
+	if got := c.resend(); len(got) != 1 || got[0] != third {
+		t.Fatalf("%d frames left, want only the third", len(got))
+	}
+	for range 3 * resendMax {
+		c.track(newSent(nil))
+	}
+	if n := len(c.resend()); n != resendMax {
+		t.Fatalf("%d frames kept, want at most %d", n, resendMax)
+	}
+}
+
+// While a laptop sleeps, Go's monotonic clock can stand still. Ages must come
+// from the clock on the wall, or old frames would go out on waking.
+func TestAgeCountsSleep(t *testing.T) {
+	if f := newSent(nil); f.queued != f.queued.Round(0) {
+		t.Error("the time still has its monotonic reading")
+	}
+	r := newFakeRelay(t)
+	a, _ := connect(t, r.URL)
+	b, _ := connect(t, r.URL)
+	r.waitPeers(t, 2)
+	old := newSent([]byte("from before the nap"))
+	old.queued = old.queued.Add(-8 * time.Hour)
+	a.out <- old
+	if err := a.Send([]byte("awake")); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, b); got != "awake" {
+		t.Errorf("got %q, want only what was sent after waking", got)
+	}
+}
+
+func TestDiscard(t *testing.T) {
+	r := newFakeRelay(t)
+	a, _ := connect(t, r.URL)
+	for range int(sendBurst) + 40 {
+		if err := a.Send([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(300 * time.Millisecond) // the burst goes out, the rest waits
+	if n := a.Discard(); n < 30 || n > 40 {
+		t.Errorf("discarded %d frames, want most of the 40 waiting", n)
+	}
+	if n := a.Pending(); n != 0 {
+		t.Errorf("%d frames are still waiting", n)
+	}
+}
+
+// Everything a long paste queued must go out, though pacing makes that slow.
+func TestCloseSendsLongPaste(t *testing.T) {
+	r := newFakeRelay(t)
+	a, _ := connect(t, r.URL)
+	b, _ := connect(t, r.URL)
+	r.waitPeers(t, 2)
+	const lines = sendBurst + 8
+	for i := range int(lines) {
+		if err := a.Send([]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = a.Close()
+	buf := make([]byte, 16)
+	for i := range int(lines) {
+		if n, _, err := b.Read(buf); err != nil || n != 1 || buf[0] != byte(i) {
+			t.Fatalf("frame %d: got %v, %v", i, buf[:n], err)
+		}
 	}
 }
 

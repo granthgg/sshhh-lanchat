@@ -138,8 +138,8 @@ func TestFormatLinkifies(t *testing.T) {
 	if !strings.Contains(line, oscLinkStart+"https://b.test"+oscST) {
 		t.Errorf("raw format did not linkify:\n%q", line)
 	}
-	if url, ok := u.OpenLastLink(); !ok || url != "https://b.test" {
-		t.Errorf("lastLink = (%q,%v), want (\"https://b.test\", true)", url, ok)
+	if u.lastLink != "https://b.test" { // not OpenLastLink: that opens a browser
+		t.Errorf("lastLink = %q, want https://b.test", u.lastLink)
 	}
 
 	// Piped/captured (not raw): no escapes at all.
@@ -148,7 +148,7 @@ func TestFormatLinkifies(t *testing.T) {
 	if strings.Contains(plain, "\x1b") {
 		t.Errorf("non-raw format leaked escapes:\n%q", plain)
 	}
-	if _, ok := u2.OpenLastLink(); ok {
+	if u2.lastLink != "" {
 		t.Error("non-raw session should not record a link to open")
 	}
 }

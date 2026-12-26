@@ -128,6 +128,10 @@ func TestParseRejects(t *testing.T) {
 		"credentials":      "https://user:pw@relay.example.dev/#" + good,
 		"path":             relayURL + "/somewhere#" + good,
 		"query":            relayURL + "/?x=1#" + good,
+		"terminal code":    "https://relay\u009b31m.example.dev/#" + good,
+		"reversed text":    "https://\u202erelay.example.dev/#" + good,
+		"lookalike letter": "https://rel\u0430y.example.dev/#" + good,
+		"zone":             "https://[fe80::1%25eth0]/#" + good,
 		"no host":          "https:///#" + good,
 	} {
 		if _, err := Parse(in); err == nil {

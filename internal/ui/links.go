@@ -34,9 +34,17 @@ const (
 )
 
 // urlRe matches http/https URLs and bare www. hosts. It is deliberately
-// permissive on the tail ([^\s<>]+) and relies on trimURLEnd to shed trailing
-// punctuation, which is where real-world URLs and sentence punctuation collide.
-var urlRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s<>]+`)
+// permissive on the tail and relies on trimURLEnd to shed trailing punctuation,
+// which is where real-world URLs and sentence punctuation collide. Characters
+// that show as blank space, or not at all, end a URL (\p{Z}, \p{C} and the
+// listed ones): a link is the one thing that may run past the window's edge, and
+// with blanks in it the part that wraps could be made to look like a separate
+// message.
+var urlRe = regexp.MustCompile(`(?i)\b(?:https?://|www\.)[^\s\p{Z}\p{C}<>` +
+	`\x{115f}\x{1160}\x{2800}\x{3164}\x{ffa0}\x{13441}\x{13442}\x{1d159}]+`)
+
+// imageHint follows a link to an image.
+const imageHint = "[image]"
 
 // imageExts marks a URL as pointing at an image so the UI can hint "[image]".
 var imageExts = []string{
@@ -140,7 +148,7 @@ func renderLinkSpans(text string, spans []urlSpan) string {
 		b.WriteString(underlineOff)
 		b.WriteString(oscLinkEnd)
 		if s.isImage {
-			b.WriteString(" " + dimOn + "[image]" + dimOff)
+			b.WriteString(" " + dimOn + imageHint + dimOff)
 		}
 		last = s.end
 	}
@@ -162,14 +170,22 @@ func openableURL(s string) (string, bool) {
 
 // openBrowser launches the platform's default handler for url, detached, so it
 // never touches the raw-mode terminal. exec.Command passes url as a single argv
-// entry with no shell, so URL contents cannot be interpreted as a command.
+// entry with no shell, so URL contents cannot be interpreted as a command. It
+// fails when there is nothing to open it with, as on a server reached over SSH.
 func openBrowser(url string) error {
+	url = strings.ReplaceAll(url, `"`, "%22") // rundll32 parses its own command line
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", url).Start()
+		cmd = exec.Command("open", url)
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
 	default:
-		return exec.Command("xdg-open", url).Start()
+		cmd = exec.Command("xdg-open", url)
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }() // reap it, so no zombie process is left behind
+	return nil
 }

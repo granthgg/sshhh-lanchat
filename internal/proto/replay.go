@@ -1,13 +1,14 @@
 package proto
 
 import (
+	"crypto/sha256"
 	"sync"
 	"time"
 )
 
 // MaxSkew is how far a message's send time may be from our clock before it is
 // refused. It is generous because people's clocks are often a little wrong,
-// and within it ReplayGuard's per-sender memory does the exact work.
+// and within it ReplayGuard remembers every frame.
 const MaxSkew = 5 * time.Minute
 
 // Verdict is ReplayGuard's decision about one message.
@@ -15,74 +16,84 @@ type Verdict int
 
 const (
 	Fresh    Verdict = iota // new: show it
-	Replayed                // already seen, or too far behind to tell: drop it
+	Replayed                // already seen: drop it
 	Stale                   // sent too long ago (or in the future): drop it
 )
 
-// ReplayGuard rejects old messages in internet rooms. On a LAN, duplicates are
-// innocent copies and Dedup is enough. Over the internet every frame passes
-// through a relay, and one that kept copies could send them again later: it
-// can't read or forge a message, but "yes, go ahead" delivered a second time
-// is harmful without either.
-//
-// Two checks cover each other's gaps. The send time sealed inside the message
-// rules out anything old, including from before we joined. The per-sender
-// window rules out repeats of anything recent.
-type ReplayGuard struct {
-	mu        sync.Mutex
-	senders   map[string]*window
-	lastPrune time.Time
+// FrameID stands for one encrypted frame.
+type FrameID [16]byte
+
+// IDOf identifies a frame by its exact bytes. Copies of a frame share an ID, and
+// no two sealed messages do, because each has a random nonce.
+func IDOf(frame []byte) FrameID {
+	sum := sha256.Sum256(frame)
+	return FrameID(sum[:16])
 }
 
-// window remembers which of a sender's last 64 sequence numbers have been seen.
-type window struct {
-	top  uint64 // highest sequence number seen
-	seen uint64 // bit n set: top-n has been seen
-	last time.Time
+// ReplayGuard lets each frame through once. Copies arrive for innocent reasons:
+// on a LAN every message goes out by multicast and broadcast, on each interface.
+// They also arrive for bad ones: anybody who recorded a frame can send it again,
+// without being able to read it, and "yes, go ahead" delivered twice can do harm.
+//
+// It deliberately ignores what a message says about itself, such as its sender
+// and sequence number. Others in the room can write whatever they like there,
+// and could have a person's next messages taken for repeats.
+//
+// Remembering goes back far enough that anything forgotten fails the send-time
+// check in Check, which also rules out recordings from before we joined.
+type ReplayGuard struct {
+	mu          sync.Mutex
+	seen, older map[FrameID]struct{}
+	since       time.Time // when seen was started
 }
+
+const (
+	// remember is how long a frame may still pass the time check: one accepted
+	// at the far edge of the future stays valid for twice MaxSkew.
+	remember = 2 * MaxSkew
+	// maxRemembered bounds memory if someone floods the room, to a few megabytes.
+	maxRemembered = 1 << 15
+)
 
 // NewReplayGuard returns an empty guard ready for use.
-func NewReplayGuard() *ReplayGuard { return &ReplayGuard{senders: make(map[string]*window)} }
+func NewReplayGuard() *ReplayGuard { return &ReplayGuard{} }
 
-// Check judges m as of now, remembering it if it is fresh.
-func (g *ReplayGuard) Check(m Msg, now time.Time) Verdict {
-	if age := now.Sub(time.UnixMilli(m.TS)); age > MaxSkew || age < -MaxSkew {
+// Check judges a frame sent at ts (Unix milliseconds), remembering it if fresh.
+func (g *ReplayGuard) Check(id FrameID, ts int64, now time.Time) Verdict {
+	if age := now.Sub(time.UnixMilli(ts)); age > MaxSkew || age < -MaxSkew {
 		return Stale
 	}
-
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.prune(now)
-
-	w := g.senders[m.ID]
-	if w == nil {
-		g.senders[m.ID] = &window{top: m.S, seen: 1, last: now}
-		return Fresh
+	if !g.FirstSeen(id, now) {
+		return Replayed
 	}
-	if m.S > w.top {
-		w.seen = w.seen<<(m.S-w.top) | 1 // shifting by 64 or more clears it
-		w.top = m.S
-	} else {
-		bit := uint64(1) << (w.top - m.S) // zero when 64 or more behind
-		if bit == 0 || w.seen&bit != 0 {
-			return Replayed
-		}
-		w.seen |= bit
-	}
-	w.last = now
 	return Fresh
 }
 
-// prune forgets senders once nothing they sent could still pass the time check:
-// a message accepted at the far edge of the future stays valid for 2×MaxSkew.
-func (g *ReplayGuard) prune(now time.Time) {
-	if now.Sub(g.lastPrune) < time.Minute {
-		return
+// FirstSeen reports whether a frame is new, remembering it if so.
+func (g *ReplayGuard) FirstSeen(id FrameID, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.has(id) {
+		return false
 	}
-	g.lastPrune = now
-	for id, w := range g.senders {
-		if now.Sub(w.last) > 2*MaxSkew {
-			delete(g.senders, id)
-		}
+	// Two generations: dropping the older one as a whole keeps every frame for
+	// at least remember, without ever searching for expired ones.
+	if g.seen == nil || now.Sub(g.since) > remember || len(g.seen) >= maxRemembered {
+		g.older, g.seen, g.since = g.seen, make(map[FrameID]struct{}), now
 	}
+	g.seen[id] = struct{}{}
+	return true
+}
+
+// Has reports whether a frame was seen before.
+func (g *ReplayGuard) Has(id FrameID) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.has(id)
+}
+
+func (g *ReplayGuard) has(id FrameID) bool {
+	_, recent := g.seen[id]
+	_, before := g.older[id]
+	return recent || before
 }

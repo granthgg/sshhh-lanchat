@@ -41,7 +41,7 @@ swaps it for a fake build if someone walks by.
   keys   /help · /quit · Tab = complete · Ctrl-B = instant hide
   saved  nothing — messages exist only while the window is open
   ────────────────────────────────────────────────────────────────
-  tip: add -k "secret" to go private — share room + passphrase
+  tip: add -ask to go private — then share the room name and passphrase
   waiting for messages…
 
 14:22:03       granth │ hello, anyone around?
@@ -52,15 +52,15 @@ swaps it for a fake build if someone walks by.
 ## Quick start
 
 ```sh
-lanchat                        # join the open room "lobby"
-lanchat -r team -k coffee123   # private room — only room + passphrase holders can read it
+lanchat                 # join the open room "lobby"
+lanchat -r team -ask    # private room: asks for a passphrase, which everyone in it needs
 ```
 
-Type a message and press Enter; `/quit` (or Ctrl-C) leaves. Add `-color` to
+Type a message and press Enter; `/help` lists the commands, and `/quit` (or
+Ctrl-C) leaves. Add `-color` to
 give every person their own stable color — no two people in the room share
-one, even with the same name. Prefer not to put the passphrase on the command
-line? Use `-ask` (prompts without echoing) or the `CHAT_KEY` environment
-variable.
+one, even with the same name. Pick a long passphrase, such as four random words:
+short ones can be guessed from recorded traffic.
 
 ## Chat over the internet
 
@@ -75,7 +75,9 @@ lanchat join "https://lanchat.sshhh-lanchat.workers.dev/#<secret>"
 ```
 
 Send the join command to whoever you want there. Everything else works as it
-does on a LAN, and `/invite` shows the command again.
+does on a LAN, and `/invite` shows the command again. Opening the link in a
+browser shows how to install lanchat and join; joining takes a computer, not a
+phone.
 
 These rooms go through a **relay**: a small program that passes messages between
 people whose networks can't reach each other directly. lanchat comes with one
@@ -95,18 +97,6 @@ the link names the relay.
 **One command (recommended)** — fetches the latest release binary for your
 machine, **verifies its SHA-256 checksum**, and puts `lanchat` on your PATH.
 No Go, no git, no SmartScreen/Gatekeeper popups:
-
-```sh
-# macOS / Linux
-curl -fsSL https://sshhh-lanchat.tech/install.sh | sh
-```
-
-```powershell
-# Windows (PowerShell)
-irm https://sshhh-lanchat.tech/install.ps1 | iex
-```
-
-**Alternative** — use the GitHub URLs directly:
 
 ```sh
 # macOS / Linux
@@ -156,7 +146,7 @@ mv lanchat-macos-arm64 ~/.local/bin/lanchat            # optional: put it on you
 </details>
 
 <details>
-<summary><b>Go install / build from source</b> — needs Go 1.25+</summary>
+<summary><b>Go install / build from source</b> — needs Go 1.21+, which fetches the exact version by itself</summary>
 
 **`go install`** (drops `lanchat` into `$(go env GOPATH)/bin` — make sure it's on your PATH):
 
@@ -209,7 +199,7 @@ and the uninstaller removes it too.
 |---------|--------|
 | *(just type)* | send a message |
 | `/who` | list who's here right now |
-| `/nick <name>` | change your display name (keeps your color) |
+| `/nick <name>` | change your display name, spaces allowed (keeps your color) |
 | `/me <action>` | send an action, e.g. `* alice waves` |
 | `/snooze [time\|off]` | pause the message bell — `/snooze` = 15 min, `/snooze 1h`, `/snooze off` |
 | `/open` | open the most recently shared link in your browser |
@@ -217,16 +207,25 @@ and the uninstaller removes it too.
 | `/clear` | clear the screen |
 | `/boss` | hide behind fake build output |
 | `/quit` | leave |
-| **Tab** | complete nicknames and commands — press again to cycle matches |
-| **Ctrl-B** | **instant boss key** — hide immediately, any key restores |
+| `/help` | list all of this in the chat |
+| **Tab** | complete nicknames (also after `@`) and commands — press again to cycle matches |
+| **Ctrl-B** | **instant boss key** — hide immediately, any key but Up and Down restores |
 | **Ctrl-O** | open the most recently shared link |
 
 Lines mentioning **your name** are shown in bold, and every arriving message
 rings the **terminal bell** — in a background window that badges the Dock icon
 (macOS), marks the tab (iTerm2, tmux), or flashes the taskbar (Windows
 Terminal). `/snooze` quiets it for a while; `-no-bell` for the whole session.
-The usual editing keys work: arrows (move / history), Home/End, Ctrl-A/E,
-Ctrl-U, Ctrl-W, Ctrl-L.
+The usual editing keys work: arrows (move / history), Ctrl- or Option-arrows
+(by word), Home/End, Ctrl-A/E, Ctrl-U, Ctrl-K, Ctrl-W, Ctrl-L.
+
+**Pasting** doesn't send anything by itself. Pasted lines wait on the input line,
+with `↵` between them, until you press Enter; each then goes out as its own
+message. (A few old terminals, such as the Linux text console, can't mark a paste.
+There each line break still counts as Enter.) A message too long for one packet is sent as several.
+
+In an internet room, a long paste goes out over some seconds. `/quit` finishes it
+first; Ctrl-C stops it.
 
 **Links.** URLs in a message are underlined and **clickable** (click or
 ⌘/Ctrl-click, depending on your terminal) in iTerm2, WezTerm, kitty, GNOME
@@ -266,8 +265,9 @@ Paste its link: image URLs are tagged `[image]` so they read at a glance. In
 Press **Ctrl-B** (or type `/boss`) and the screen is instantly replaced with
 plausible build output ending at a shell prompt. While hidden, nothing pops up
 and nothing beeps — incoming messages are held in memory (never on disk) and
-**replayed the moment you come back** (last 500 lines). Any keystroke restores
-the chat. Run with `-stealth` to disguise the normal prompt as a shell too —
+**replayed the moment you come back** (last 500 lines). Any key but Up and
+Down restores the chat as you left it, and scrolling up while hidden doesn't show it
+in terminals with an alternate screen (nearly all of them). Run with `-stealth` to disguise the normal prompt as a shell too —
 chat lines then render as flat, logger-style output and the bell stays off.
 
 ## How it works
@@ -301,28 +301,45 @@ Wire format, package layout, and threading model: [docs/ARCHITECTURE.md](docs/AR
 
 ## Security model
 
-**Protects against:** casual shoulder-surfing (the boss key, the log-like
-format) and passive sniffing of a **private** room — without the passphrase,
-captured packets are unreadable ciphertext.
+**Protects against:**
+
+- **Reading along.** Without the passphrase or invite link, the packets of a **private** or internet room are unreadable (AES-256-GCM). They come in a few fixed sizes, so length says little either.
+- **Tampering and replays.** In those rooms a changed packet is refused, and so is a recorded one sent again, or anything more than 5 minutes old. Someone who has just joined can still be shown a younger one; a message that took over a minute says when it was sent.
+- **Forged screens.** A message can't inject terminal codes, reverse its text direction, or run on into something that looks like a separate line from someone else. lanchat's own notices have no name, which every message has, so none can pass for one.
+- **Disruption from inside.** Someone in the room can't silence others by forging their messages, or use up their computer's memory by inventing people. They can still be a nuisance: anyone in a room can post as much as they like.
+- **Shoulder-surfing**, a little: the boss key and the log-like format.
 
 **Does *not* provide:**
 
 - **Privacy in open rooms.** With no passphrase, the key derives from the room name alone — treat an open room as a public channel on that LAN. The startup banner tells you which mode you're in.
-- **Identity.** Anyone with the passphrase can use any nickname; there is no proof that "alice" is Alice.
+- **Identity.** Anyone in the room can use any nickname; there is no proof that "alice" is Alice. lanchat warns when two people go by the same name or one that looks the same, and warns you when someone sends messages under your identity.
+- **Strength beyond your passphrase.** Someone who recorded a private LAN room can try passphrases against the recording for as long as they like. Use four or more random words; lanchat warns about short ones. Internet rooms always use a random 128-bit secret.
+- **Protection from people you invited.** Everyone in a room holds the same key, so anyone who has it can read, write and pass it on. To shut someone out, start a new room.
 - **Forward secrecy or message signing.** It's a lightweight LAN toy, not Signal — don't send anything you wouldn't say out loud in the office.
 
-**Internet rooms** always use a random 128-bit secret, so there is no open or
-guessable room. Each message also carries its send time inside the encryption,
-and lanchat refuses repeats and anything more than 5 minutes old, so a dishonest
-relay can't replay old messages. A relay can still see IP addresses, message
-times and sizes, and it can delay or drop messages. The other limits above
-apply too.
+**Internet rooms.** The relay never gets the key, so it can't read or forge
+messages. It can see IP addresses, when messages are sent and roughly how big they
+are, and it can delay or drop them. One caution: the page that an invite link shows
+in a browser comes from the relay, so opening it there trusts whoever runs the
+relay. Joining with `lanchat join` doesn't.
 
-Incoming text is stripped of control characters before display, so a peer can't
-inject terminal escape sequences. The only escapes ever written are the ones
-lanchat generates itself, locally, *after* sanitizing — the styling and the
-clickable-link wrapper — and `/open` refuses to launch anything that isn't an
-`http`/`https` URL. But a shared passphrase still means shared trust.
+**Older versions.** Up to 2.7.0, messages in a private LAN room carried no send
+time. They are still accepted, so replay protection there is only complete once
+everyone has updated. Those versions also lack the protections against people
+inside the room: someone there can make a 2.7.0 user miss another's messages.
+
+The only terminal codes ever written are the ones lanchat generates itself, after
+cleaning the text: the styling and the clickable-link wrapper. `/open` refuses to
+launch anything that isn't an `http`/`https` URL.
+
+**Checking a download.** The installers refuse any file that doesn't match the
+release's published checksum. Releases after 2.7.0 also carry a signed public
+record of the commit and workflow that built them, which you can check with the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify <file> --repo granthgg/sshhh-lanchat
+```
 
 ## Troubleshooting
 
@@ -356,14 +373,14 @@ its old PATH. Open a new terminal (or run `hash -r`).
 
 ```sh
 make build      # build ./lanchat for this machine
-make test       # unit tests (crypto round-trip, room isolation, dedup, sanitizer)
+make test       # unit tests (crypto round-trip, room isolation, replays, sanitizer)
 make vet        # go vet ./...
 make cross      # binaries for all desktop targets into dist/
 ```
 
 Standard Go layout: `cmd/lanchat/` is the CLI entry point, and
 `internal/{chat,crypto,proto,roster,transport,ui}` hold the session loop,
-key derivation + AES-GCM sealing, message records/dedup, presence tracking,
+key derivation + AES-GCM sealing, message records/replay guard, presence tracking,
 UDP multicast/broadcast, and the raw-mode terminal UI.
 `internal/{invite,relay}` add invite links and the internet connection, and
 `relay/` is the Cloudflare program. Zero third-party crypto — encryption is

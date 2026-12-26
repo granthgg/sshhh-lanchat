@@ -1,6 +1,6 @@
 // Package proto defines the message record exchanged between peers, along with
-// the small helpers that guard the wire: sequence numbering, duplicate
-// suppression, text sanitizing, and size-bounded encoding.
+// the small helpers that guard the wire: refusing duplicates and
+// replays, text sanitizing, and size-bounded encoding.
 package proto
 
 import (
@@ -8,11 +8,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"strconv"
+	"math"
+	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -36,8 +35,8 @@ type Msg struct {
 	S  uint64 `json:"s"`           // per-sender sequence number
 	B  string `json:"b,omitempty"` // body text
 
-	// TS is the send time in Unix milliseconds. Only internet rooms set it
-	// (see ReplayGuard); LAN frames leave it out.
+	// TS is the send time in Unix milliseconds. Private and internet rooms set
+	// it (see ReplayGuard); open LAN rooms leave it out.
 	TS int64 `json:"ts,omitempty"`
 }
 
@@ -46,8 +45,10 @@ type Msg struct {
 // GCM tag). Staying under these numbers means a message is never IP-fragmented
 // — fragments are the first thing flaky Wi-Fi gear and office networks drop.
 const (
-	// MaxBodyRunes caps a chat line by character count (what the user sees
-	// while typing).
+	// MaxNickRunes caps a nickname.
+	MaxNickRunes = 24
+	// MaxBodyRunes caps one message by character count. Longer text is sent
+	// as several (see SplitBody).
 	MaxBodyRunes = 900
 	// MaxBodyBytes caps the UTF-8 encoding of a body. A rune can be up to 4
 	// bytes, so a rune cap alone is not enough: 900 runes of emoji is 3.6 KB.
@@ -55,6 +56,11 @@ const (
 	// MaxRawBytes bounds the JSON payload handed to the cipher, with margin
 	// for tunnels/VLANs with a smaller-than-1500 MTU.
 	MaxRawBytes = 1200
+
+	// MaxFrameBytes and MaxIDBytes bound what is accepted. lanchat itself never
+	// comes near either, but not everything that arrives was sent by lanchat.
+	MaxFrameBytes = 2048
+	MaxIDBytes    = 64
 )
 
 // NewInstanceID returns a short random id identifying one running process. It
@@ -95,6 +101,68 @@ func (m Msg) EncodeBounded(max int) ([]byte, error) {
 	}
 }
 
+// SplitBody cuts text into pieces that each fit into one message like m, so
+// that long text goes out whole instead of losing its end. The limits are in
+// bytes, and most scripts take two or three per letter, so for them the cut
+// comes well before MaxBodyRunes. It cuts at spaces where it can, and before a
+// link rather than inside one, since half a link leads nowhere or elsewhere.
+func (m Msg) SplitBody(text string) []string {
+	m.S, m.B = math.MaxUint64, ""
+	empty, err := marshalCompact(m)
+	if err != nil {
+		return []string{text}
+	}
+	encodedMax := MaxRawBytes - len(empty) - len(`,"b":""`)
+
+	var parts []string
+	for text != "" {
+		size, runes, encoded := 0, 0, 0
+		space := 0 // where the last space in this piece ends
+		for _, r := range text {
+			n := utf8.RuneLen(r)
+			e := n
+			if r == '"' || r == '\\' {
+				e = 2 // escaped in JSON
+			}
+			if runes == MaxBodyRunes || size+n > MaxBodyBytes || encoded+e > encodedMax {
+				break
+			}
+			size, runes, encoded = size+n, runes+1, encoded+e
+			if r == ' ' {
+				space = size
+			}
+		}
+		switch {
+		case size == len(text):
+		case size == 0: // no room at all: not reachable with a clamped nick
+			return append(parts, text)
+		case space > size/2, space > 0 && hasLink(text[space:size]):
+			size = space
+		}
+		parts = append(parts, text[:size])
+		text = text[size:]
+	}
+	return parts
+}
+
+func hasLink(s string) bool {
+	return strings.Contains(s, "://") || strings.Contains(s, "www.")
+}
+
+// padTo is the step message sizes are rounded up to.
+const padTo = 256
+
+// Pad adds trailing spaces, which JSON ignores, so that an encrypted frame does
+// not give away how long a message is, or whether it is a message at all rather
+// than a heartbeat.
+func Pad(raw []byte) []byte {
+	size := min((len(raw)+padTo-1)/padTo*padTo, MaxRawBytes)
+	if len(raw) >= size {
+		return raw
+	}
+	return append(raw, bytes.Repeat([]byte{' '}, size-len(raw))...)
+}
+
 func marshalCompact(m Msg) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -111,70 +179,22 @@ type SeqGen struct{ n atomic.Uint64 }
 // Next returns the next sequence number. It is safe for concurrent use.
 func (s *SeqGen) Next() uint64 { return s.n.Add(1) }
 
-// Dedup remembers recently seen (id, seq) pairs so the same logical message —
-// which may arrive several times because we send over multicast *and* broadcast
-// and may listen on several interfaces — is shown only once.
-type Dedup struct {
-	mu        sync.Mutex
-	seen      map[string]time.Time
-	lastPrune time.Time
-}
-
-const (
-	dedupTTL     = 2 * time.Minute
-	dedupSoftCap = 8192  // start pruning expired entries above this
-	dedupHardCap = 32768 // flood guard: keep only the last few seconds
-)
-
-// NewDedup returns an empty Dedup ready for use.
-func NewDedup() *Dedup { return &Dedup{seen: make(map[string]time.Time)} }
-
-// FirstSeen reports whether this (id, seq) is new, recording it if so.
-func (d *Dedup) FirstSeen(id string, seq uint64) bool {
-	key := id + ":" + strconv.FormatUint(seq, 10)
-	now := time.Now()
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if _, ok := d.seen[key]; ok {
-		return false
-	}
-	d.seen[key] = now
-
-	// Prune at most once per second so a sustained burst can't turn every
-	// insert into an O(n) sweep.
-	if len(d.seen) > dedupSoftCap && now.Sub(d.lastPrune) > time.Second {
-		d.lastPrune = now
-		for k, t := range d.seen {
-			if now.Sub(t) > dedupTTL {
-				delete(d.seen, k)
-			}
-		}
-		if len(d.seen) > dedupHardCap { // someone with the key is flooding
-			for k, t := range d.seen {
-				if now.Sub(t) > 5*time.Second {
-					delete(d.seen, k)
-				}
-			}
-		}
-	}
-	return true
-}
-
 // Sanitize strips control characters from text arriving off the network (and
 // from our own input) so a peer cannot inject ANSI escape sequences to spoof
 // lines, move the cursor, or otherwise scramble another person's terminal.
-// Tabs become spaces; everything else below 0x20 (including ESC) is dropped.
+// Tabs and exotic line breaks become spaces. Dropped are the control codes,
+// including ESC and the C1 range (0x80-0x9f, where some terminals accept a
+// one-character form of "ESC ["), and the marks that reverse text direction,
+// which can make a message or a link read as something it is not.
 func Sanitize(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
 		switch {
-		case r == '\t':
+		case r == '\t', r == 0x2028, r == 0x2029:
 			b.WriteByte(' ')
-		case r < 0x20 || r == 0x7f:
-			// drop control characters, including ESC (0x1b)
+		case unicode.IsControl(r), r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
+			// dropped
 		default:
 			b.WriteRune(r)
 		}
@@ -184,24 +204,30 @@ func Sanitize(s string) string {
 
 // Mentions reports whether text mentions nick as a whole word, ignoring case
 // and a leading '@'. "hey granth!" and "@Granth ping" mention "granth";
-// "granthology" does not. Word characters are letters, digits, '_' and '-';
-// a nick containing other characters is only matched between non-word runes.
+// "granthology" does not. Word characters are letters, digits, '_' and '-'.
+// The nick itself may contain others, as "john.doe" and "John Smith" do.
 func Mentions(text, nick string) bool {
-	if nick == "" {
+	t, n := foldRunes(text), foldRunes(nick)
+	if len(n) == 0 {
 		return false
 	}
-	var tok []rune
-	for _, r := range text {
-		if isWordRune(r) {
-			tok = append(tok, r)
-			continue
-		}
-		if len(tok) > 0 && strings.EqualFold(string(tok), nick) {
+	for i := 0; i+len(n) <= len(t); i++ {
+		end := i + len(n)
+		if slices.Equal(t[i:end], n) &&
+			(i == 0 || !isWordRune(t[i-1])) && (end == len(t) || !isWordRune(t[end])) {
 			return true
 		}
-		tok = tok[:0]
 	}
-	return len(tok) > 0 && strings.EqualFold(string(tok), nick)
+	return false
+}
+
+// foldRunes lowercases rune by rune, for comparing without regard to case.
+func foldRunes(s string) []rune {
+	rs := []rune(s)
+	for i, r := range rs {
+		rs[i] = unicode.ToLower(unicode.ToUpper(r))
+	}
+	return rs
 }
 
 func isWordRune(r rune) bool {

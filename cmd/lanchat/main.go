@@ -9,7 +9,7 @@
 // Quick start:
 //
 //	lanchat                        # join the open "lobby" room
-//	lanchat -r team -k hunter2     # a private, encrypted room
+//	lanchat -r team -ask           # a private room; asks for the passphrase
 //	lanchat -n alice               # set your name
 //	lanchat share                  # an internet room; prints an invite link
 //	lanchat join "<link>"          # join one
@@ -31,7 +31,6 @@ import (
 
 	"github.com/granthgg/sshhh-lanchat/internal/chat"
 	"github.com/granthgg/sshhh-lanchat/internal/invite"
-	"github.com/granthgg/sshhh-lanchat/internal/proto"
 	"github.com/granthgg/sshhh-lanchat/internal/ui"
 )
 
@@ -56,8 +55,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "run lanchat -h for help")
 		os.Exit(2)
 	}
-	if o.showVersion {
+	switch {
+	case o.showVersion:
 		fmt.Println("lanchat", version)
+		return
+	case o.command == "help":
+		usage()
 		return
 	}
 
@@ -80,11 +83,12 @@ func main() {
 		if err != nil {
 			fatal(err.Error())
 		}
-		cfg.Invite = &inv
+		cfg.Invite, cfg.KeyVisible = &inv, o.link != ""
 	default:
 		if cfg.Passphrase, err = resolveKey(o.key, o.ask); err != nil {
 			fatal(err.Error())
 		}
+		cfg.KeyVisible = o.key != ""
 	}
 	if err := chat.Run(cfg); err != nil {
 		fatal(err.Error())
@@ -93,7 +97,7 @@ func main() {
 
 // options is the parsed command line.
 type options struct {
-	command     string // "" (LAN room), "share" or "join"
+	command     string // "" (LAN room), "share", "join" or "help"
 	link        string // join: the invite link, or "" to prompt for it
 	relay       string // share: the relay to open the room on
 	key         string
@@ -158,21 +162,28 @@ func parseArgs(args []string) (options, error) {
 		o.command, words = words[0], words[1:]
 	}
 	switch o.command {
-	case "", "share":
+	case "", "share", "help":
+	case "version":
+		o.showVersion = true
 	case "join":
 		if len(words) > 0 {
 			o.link, words = words[0], words[1:]
 		}
 	default:
-		return o, fmt.Errorf("unknown command %q", o.command)
+		if !strings.Contains(o.command, "#") {
+			return o, errUnknownCommand
+		}
+		o.command, o.link = "join", o.command // a bare invite link
 	}
 	if len(words) > 0 {
-		return o, fmt.Errorf("unexpected argument %q", words[0])
+		return o, errExtraWords
 	}
 
 	var misused error
 	fs.Visit(func(f *flag.Flag) {
 		switch {
+		case (f.Name == "key" || f.Name == "k") && o.key == "":
+			misused = errEmptyKey
 		case o.command != "" && lanOnly[f.Name]:
 			misused = fmt.Errorf("-%s only applies to LAN rooms: in an internet room the link itself is the key", f.Name)
 		case o.command != "share" && f.Name == "relay":
@@ -194,7 +205,7 @@ func parseArgs(args []string) (options, error) {
 		}
 	}
 
-	o.cfg.Nick = proto.ClampRunes(proto.Sanitize(*nick), 24)
+	o.cfg.Nick = chat.CleanNick(*nick)
 	if o.cfg.Nick == "" {
 		o.cfg.Nick = "anon"
 	}
@@ -209,6 +220,17 @@ func parseArgs(args []string) (options, error) {
 	o.cfg.Version = version
 	return o, nil
 }
+
+// Neither of these repeats what was typed. It may be an invite link or a piece of
+// one, and that is a secret: errors get pasted into bug reports.
+var (
+	errUnknownCommand = errors.New("unknown command: the commands are share, join, help and version")
+	errExtraWords     = errors.New("unexpected argument. Put quotes around an invite link, or a name with spaces")
+)
+
+// errEmptyKey refuses a blank passphrase. Asking for one means wanting a private
+// room, and a blank one (often an unset variable) would open it to everybody.
+var errEmptyKey = errors.New("the passphrase is empty, which would leave the room open to anyone. For an open room, leave out -k and -ask")
 
 // resolveKey picks the passphrase from, in order: -key flag, CHAT_KEY env, or an
 // interactive no-echo prompt when -ask was given. Passing secrets on the command
@@ -228,6 +250,9 @@ func resolveKey(flagKey string, ask bool) (string, error) {
 		key, err := readHidden("room passphrase: ")
 		if err != nil {
 			return "", fmt.Errorf("could not read the passphrase (-ask needs an interactive terminal): %w", err)
+		}
+		if key == "" {
+			return "", errEmptyKey
 		}
 		return key, nil
 	}
@@ -259,7 +284,7 @@ func defaultNick() string {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `lanchat %s — ephemeral encrypted terminal chat
+	fmt.Printf(`lanchat %s — ephemeral encrypted terminal chat
 
 usage: lanchat [flags]                 chat on this LAN, no server
        lanchat share [flags]           open an internet room and print its link
@@ -278,7 +303,7 @@ flags:
 
 LAN rooms only:
   -r, -room <name>   channel to join (default "lobby")
-  -k, -key  <phrase> room passphrase (prefer CHAT_KEY env or -ask)
+  -k, -key  <phrase> room passphrase (prefer -ask, or CHAT_KEY in scripts)
       -ask           prompt for the passphrase without echoing it
       -iface <name>  pin a network interface (default: auto-detect)
       -ttl <n>       multicast TTL; raise above 1 only on LANs that route
@@ -291,7 +316,6 @@ lanchat share only:
 examples:
   lanchat                             join the open "lobby"
   lanchat -r team -ask                private room, prompt for passphrase
-  CHAT_KEY=hunter2 lanchat -r team    private room via environment
   lanchat -n alice -color             named, with colored nicks
   lanchat share -n alice              internet room; send the link to friends
 

@@ -14,6 +14,10 @@ import (
 // presenceTTL is how long a peer may go unheard-from before it is dropped.
 const presenceTTL = 13 * time.Second
 
+// maxPeers bounds memory if somebody invents people. Beyond it, newcomers can
+// still talk; they are just not announced or listed.
+const maxPeers = 500
+
 type peer struct {
 	nick string
 	last time.Time
@@ -39,11 +43,15 @@ func NewTTL(ttl time.Duration) *Roster {
 // Seen records activity from a peer. It reports whether this is the first
 // sighting (so the caller can announce a join exactly once) and, when it is
 // not, the previously known nickname — so the caller can announce a rename
-// whenever prev differs from nick.
+// whenever prev differs from nick. When the roster is full, a new peer is not
+// recorded and nothing is reported.
 func (r *Roster) Seen(id, nick string) (prev string, isNew bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p, ok := r.peers[id]
+	if !ok && len(r.peers) >= maxPeers {
+		return nick, false
+	}
 	if !ok {
 		r.peers[id] = &peer{nick: nick, last: time.Now()}
 		return "", true
@@ -52,6 +60,13 @@ func (r *Roster) Seen(id, nick string) (prev string, isNew bool) {
 	p.nick = nick
 	p.last = time.Now()
 	return prev, false
+}
+
+// Full reports whether newcomers can no longer be recorded.
+func (r *Roster) Full() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.peers) >= maxPeers
 }
 
 // Leave removes a peer that announced departure, returning its last nickname.

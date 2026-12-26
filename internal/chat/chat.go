@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/granthgg/sshhh-lanchat/internal/crypto"
 	"github.com/granthgg/sshhh-lanchat/internal/invite"
@@ -67,6 +68,7 @@ type Config struct {
 	Broadcast  bool   // send directed-broadcast copies alongside multicast
 	TTL        int    // multicast TTL (1 = stay on the local segment)
 	Bell       bool   // terminal bell on new messages — the Dock-badge/taskbar signal
+	KeyVisible bool   // the passphrase or link was typed on the command line
 	Version    string // version string shown in the banner
 	// NoUpdateCheck disables the one-shot GitHub Releases lookup that
 	// notifies when a newer version exists. In a LAN room that request is the
@@ -87,14 +89,24 @@ type Client struct {
 	tr  link
 	ui  *ui.UI
 	ros *roster.Roster
-	dd  *proto.Dedup
 	seq proto.SeqGen
 	snz *snoozer
 
-	// Internet rooms only; nil on a LAN.
-	invite     *invite.Invite
-	guard      *proto.ReplayGuard
-	staleNoted map[string]bool // senders already reported; recvLoop only
+	invite *invite.Invite // internet rooms only; nil on a LAN
+
+	guard *proto.ReplayGuard // shows each frame once
+	sent  *proto.ReplayGuard // the frames we sent, to tell them from forged ones
+
+	// timed is whether messages carry their send time, so that old recordings
+	// can be refused. Open LAN rooms leave it out: anyone can write there, and so
+	// gains nothing by repeating what somebody else wrote.
+	timed bool
+
+	// For recvLoop only.
+	staleNoted  map[string]bool // senders already reported
+	forgedNoted time.Time       // when the last warning about posing was shown
+	crowdNoted  time.Time       // when the last warning about a full roster was shown
+	answerAt    time.Time       // when the last answer to a join goes out
 
 	aead      crypto.AEAD
 	pingEvery time.Duration
@@ -117,7 +129,8 @@ func Run(cfg Config) error {
 		id:        proto.NewInstanceID(),
 		nick:      cfg.Nick,
 		room:      cfg.Room,
-		dd:        proto.NewDedup(),
+		guard:     proto.NewReplayGuard(),
+		sent:      proto.NewReplayGuard(),
 		snz:       newSnoozer(),
 		quit:      make(chan struct{}),
 		stealth:   cfg.Stealth,
@@ -144,15 +157,16 @@ func Run(cfg Config) error {
 		// Stealth never bells: a beep draws exactly the attention the
 		// mode exists to avoid.
 		Bell: cfg.Bell && !cfg.Stealth,
+		Self: c.id,
 	})
 	c.ui.Completer = c.completions
 
 	c.installSignals()
 	if relayed != nil {
-		c.internetBanner(cfg.ShowInvite)
+		c.internetBanner(cfg.ShowInvite, cfg.KeyVisible)
 		relayed.Start(c.onRelayState)
 	} else {
-		c.banner(cfg.Passphrase != "")
+		c.banner(cfg.Passphrase, cfg.KeyVisible)
 	}
 
 	go c.recvLoop()
@@ -170,7 +184,7 @@ func Run(cfg Config) error {
 			break
 		}
 	}
-	c.shutdown()
+	c.shutdown(true)
 	return nil
 }
 
@@ -187,10 +201,11 @@ func (c *Client) openLAN(cfg Config) error {
 		TTL:       cfg.TTL,
 	})
 	if err != nil {
-		return fmt.Errorf("%w\n(is another program using the port, or is the network down?)", err)
+		return err
 	}
 	c.aead, c.tr = aead, tr
 	c.multicast = tr.Joined() > 0
+	c.timed = cfg.Passphrase != ""
 	c.ros = roster.New()
 	c.pingEvery = lanPingEvery
 	return nil
@@ -217,8 +232,7 @@ func (c *Client) openInternet(cfg Config) (*relay.Client, error) {
 	}
 	c.aead, c.tr = aead, rc
 	c.invite = cfg.Invite
-	c.guard = proto.NewReplayGuard()
-	c.staleNoted = make(map[string]bool)
+	c.timed = true
 	c.ros = roster.NewTTL(netPresence)
 	c.pingEvery = netPingEvery
 	return rc, nil
@@ -252,7 +266,8 @@ func (c *Client) setNick(n string) {
 var commandNames = []string{"/boss", "/clear", "/help", "/invite", "/me", "/nick", "/open", "/quit", "/snooze", "/who"}
 
 // completions is the UI's Tab-completion source: slash commands at the start
-// of the line, and the nicknames currently in the room anywhere.
+// of the line, and the nicknames currently in the room anywhere, with or
+// without an '@' in front.
 func (c *Client) completions(word string, lineStart bool) []string {
 	if strings.HasPrefix(word, "/") {
 		if !lineStart {
@@ -260,7 +275,15 @@ func (c *Client) completions(word string, lineStart bool) []string {
 		}
 		return filterPrefixFold(commandNames, word)
 	}
-	return filterPrefixFold(c.ros.List(), word)
+	at := ""
+	if strings.HasPrefix(word, "@") {
+		at, word = "@", word[1:]
+	}
+	names := filterPrefixFold(c.ros.List(), word)
+	for i := range names {
+		names[i] = at + names[i]
+	}
+	return names
 }
 
 // filterPrefixFold returns the entries of list that start with prefix,
@@ -280,28 +303,59 @@ func filterPrefixFold(list []string, prefix string) []string {
 // handleLine processes one line of input; it returns true to quit.
 func (c *Client) handleLine(line string) bool {
 	line = strings.TrimRight(line, "\r\n")
+	if line == ui.Interrupt {
+		c.shutdown(false)
+		return true
+	}
 	if strings.TrimSpace(line) == "" {
 		return false
 	}
-	if strings.HasPrefix(line, "/") {
+	if isCommand(line) {
 		return c.command(line)
 	}
-	text := clampBody(line)
-	c.ui.Chat(c.id, c.currentNick(), text, false, false) // echo locally, exactly what will be sent
-	c.say(proto.TypeMsg, text)
+	c.post(proto.TypeMsg, line)
 	return false
 }
 
-// clampBody sanitizes outgoing text and enforces both caps: runes for what a
-// line may hold, bytes so the encrypted frame fits one unfragmented datagram
-// (fragments are the first thing flaky networks drop).
-func clampBody(s string) string {
-	return proto.ClampBytes(proto.ClampRunes(proto.Sanitize(s), proto.MaxBodyRunes), proto.MaxBodyBytes)
+// isCommand tells a slash command from text that merely starts with a slash: a
+// path such as /usr/bin, or pasted lines, which are never run as commands.
+func isCommand(line string) bool {
+	if !strings.HasPrefix(line, "/") || strings.Contains(line, "\n") {
+		return false
+	}
+	return !strings.Contains(strings.Fields(line)[0][1:], "/")
+}
+
+// post sends text the user typed, as one message per line, and more for a line
+// too long for one datagram. Each is echoed locally exactly as it is sent. If
+// one can't go out the rest are held back, so nothing arrives with a gap.
+func (c *Client) post(t, text string) {
+	var parts []string
+	for _, line := range strings.Split(text, "\n") {
+		if line = strings.TrimRight(proto.Sanitize(line), " "); line != "" {
+			parts = append(parts, c.message(t, "").SplitBody(line)...)
+		}
+	}
+	for i, part := range parts {
+		if t == proto.TypeMe {
+			c.ui.Action(c.id, c.currentNick(), part, false, false)
+		} else {
+			c.ui.Chat(c.id, c.currentNick(), part, false, false)
+		}
+		if err := c.send(t, part); err != nil {
+			note := "not sent: " + err.Error()
+			if rest := len(parts) - i - 1; rest > 0 {
+				note += fmt.Sprintf(" (nor were the %d lines after it)", rest)
+			}
+			c.ui.System(note)
+			return
+		}
+	}
 }
 
 func (c *Client) command(line string) (quit bool) {
 	fields := strings.Fields(line)
-	switch fields[0] {
+	switch strings.ToLower(fields[0]) {
 	case "/quit", "/exit", "/q":
 		return true
 	case "/nick", "/name":
@@ -309,29 +363,32 @@ func (c *Client) command(line string) (quit bool) {
 			c.ui.System("usage: /nick <name>")
 			return false
 		}
-		newNick := proto.ClampRunes(proto.Sanitize(fields[1]), 24)
+		newNick := CleanNick(strings.Join(fields[1:], " "))
 		if newNick == "" {
-			c.ui.System("that name is empty after removing control characters")
+			c.ui.System("a name needs at least one letter, number or emoji")
 			return false
 		}
 		old := c.currentNick()
+		if newNick == old {
+			c.ui.System("you are already " + old)
+			return false
+		}
 		c.setNick(newNick)
 		c.ui.System(old + " is now " + newNick)
 		c.send(proto.TypeJoin, "") // re-announce under the new name
+		c.warnSameName(newNick)
 	case "/me":
 		if len(fields) < 2 {
 			c.ui.System("usage: /me <action>")
 			return false
 		}
-		text := clampBody(strings.TrimSpace(line[len("/me"):]))
-		c.ui.Action(c.id, c.currentNick(), text, false, false)
-		c.say(proto.TypeMe, text)
+		c.post(proto.TypeMe, strings.TrimSpace(line[len("/me"):]))
 	case "/who", "/names":
 		names := c.ros.List()
 		if len(names) == 0 {
 			c.ui.System("nobody else is here right now (just you)")
 		} else {
-			c.ui.System(fmt.Sprintf("here now (%d): %s", len(names), strings.Join(names, ", ")))
+			c.ui.System(fmt.Sprintf("here now (%d): you, %s", len(names)+1, strings.Join(names, ", ")))
 		}
 	case "/invite":
 		if c.invite == nil {
@@ -342,22 +399,39 @@ func (c *Client) command(line string) (quit bool) {
 	case "/clear":
 		c.ui.ClearScreen()
 	case "/open", "/o":
-		if url, ok := c.ui.OpenLastLink(); ok {
-			c.ui.System("opening " + url)
-		} else {
-			c.ui.System("no link yet — /open (or Ctrl-O) opens the last link shared")
-		}
+		c.ui.OpenLastLink()
 	case "/boss":
 		c.ui.ToggleBoss()
 	case "/snooze":
 		c.snoozeCmd(fields)
 	case "/help", "/?":
-		c.ui.System("commands: /who  /nick <name>  /me <action>  /snooze [time|off]  /open  /invite  /clear  /boss  /quit")
-		c.ui.System("keys: Tab completes names & commands (repeat to cycle) · Ctrl-B = instant hide · Ctrl-O = open last link")
+		c.ui.System(c.helpText())
 	default:
 		c.ui.System("unknown command " + fields[0] + " — try /help")
 	}
 	return false
+}
+
+// helpText is what /help shows, one entry a line.
+func (c *Client) helpText() string {
+	lines := []string{
+		"/who                see who is here",
+		"/nick <name>        change your name",
+		"/me <action>        /me waves shows as * " + c.currentNick() + " waves",
+		"/snooze [time|off]  mute the bell, for 15m by default",
+		"/open               open the last link shared",
+	}
+	if c.invite != nil {
+		lines = append(lines, "/invite             show the link to this room")
+	}
+	return strings.Join(append(lines,
+		"/clear              clear the screen",
+		"/boss               hide the chat, like Ctrl-B",
+		"/quit               leave, like Ctrl-C",
+		"Tab                 complete a name or command",
+		"Ctrl-B              hide the chat until you press a key",
+		"Ctrl-O              open the last link shared",
+	), "\n")
 }
 
 // defaultSnooze is how long a bare /snooze quiets the message bell.
@@ -488,36 +562,39 @@ func (s *snoozer) remaining() time.Duration {
 
 // ---- networking loops ------------------------------------------------------
 
-func (c *Client) send(t, body string) error {
-	m := proto.Msg{T: t, ID: c.id, N: c.currentNick(), S: c.seq.Next(), B: body}
-	if c.guard != nil {
+// message returns a message from us, still without its sequence number.
+func (c *Client) message(t, body string) proto.Msg {
+	m := proto.Msg{T: t, ID: c.id, N: c.currentNick(), B: body}
+	if c.timed {
 		m.TS = time.Now().UnixMilli()
 	}
+	return m
+}
+
+func (c *Client) send(t, body string) error {
+	m := c.message(t, body)
+	m.S = c.seq.Next()
 	raw, err := m.EncodeBounded(proto.MaxRawBytes)
 	if err != nil {
 		return err
 	}
-	frame, err := crypto.Seal(c.aead, raw)
+	frame, err := crypto.Seal(c.aead, proto.Pad(raw))
 	if err != nil {
 		return err
 	}
+	c.sent.FirstSeen(proto.IDOf(frame), time.Now()) // before it can echo back
 	return c.tr.Send(frame)
 }
 
-// say sends something the user typed, and tells them if it could not go out.
-func (c *Client) say(t, body string) {
-	if err := c.send(t, body); err != nil {
-		c.ui.System("not sent: " + err.Error())
-	}
-}
-
 // admit decides whether an authentic message is new enough to act on.
-func (c *Client) admit(m proto.Msg) bool {
-	if c.guard == nil {
-		return c.dd.FirstSeen(m.ID, m.S) // copies from multicast+broadcast / multiple interfaces
-	}
+func (c *Client) admit(m proto.Msg, id proto.FrameID) bool {
 	now := time.Now()
-	switch c.guard.Check(m, now) {
+	// Up to 2.7.0, lanchat put no send time in LAN messages. Those are still
+	// accepted there; nobody can strip the time from a message that has one.
+	if !c.timed || (c.invite == nil && m.TS == 0) {
+		return c.guard.FirstSeen(id, now)
+	}
+	switch c.guard.Check(id, m.TS, now) {
 	case proto.Fresh:
 		return true
 	case proto.Stale:
@@ -532,17 +609,38 @@ func (c *Client) noteStale(m proto.Msg, now time.Time) {
 	if c.staleNoted[m.ID] || len(c.staleNoted) >= maxStaleNotes {
 		return
 	}
+	if c.staleNoted == nil {
+		c.staleNoted = make(map[string]bool)
+	}
 	c.staleNoted[m.ID] = true
 	c.ui.System(fmt.Sprintf("ignoring a message from %s: its send time is %s off from this computer's clock. Check that both clocks are right.",
 		displayNick(m.N), formatDur(now.Sub(time.UnixMilli(m.TS)).Abs())))
 }
 
-// displayNick makes a nickname off the wire safe to print.
-func displayNick(n string) string {
-	if n = proto.Sanitize(n); n == "" {
-		return "?"
+// sameNameNote returns a warning if name, just taken by someone, is now used by
+// more than one person, or "". Often it is an accident, as when two people start
+// with the same computer user name. But nothing proves who anybody is, so it may
+// also be someone posing as a person already here.
+func (c *Client) sameNameNote(name string) string {
+	others := 0
+	for _, n := range c.ros.List() {
+		if lookAlike(n, name) {
+			others++
+		}
 	}
-	return n
+	switch {
+	case others > 0 && lookAlike(name, c.currentNick()):
+		return "you are not the only " + name + " here. To change your name: /nick <name>"
+	case others > 1:
+		return fmt.Sprintf("careful: %d people here now go by %s", others, name)
+	}
+	return ""
+}
+
+func (c *Client) warnSameName(name string) {
+	if note := c.sameNameNote(name); note != "" {
+		c.ui.System(note)
+	}
 }
 
 func (c *Client) recvLoop() {
@@ -573,65 +671,119 @@ func (c *Client) recvLoop() {
 		if debugOn {
 			fmt.Fprintf(os.Stderr, "[dbg] recv %d bytes from %v\n", n, src)
 		}
-		plaintext, err := crypto.Open(c.aead, buf[:n])
-		if err != nil {
-			if debugOn {
-				fmt.Fprintf(os.Stderr, "[dbg] decrypt failed (not our key?)\n")
-			}
-			continue // not our room / not decryptable
-		}
-		var m proto.Msg
-		if json.Unmarshal(plaintext, &m) != nil {
-			continue
-		}
-		if m.ID == "" || m.ID == c.id {
-			continue // ignore malformed and our own loopback echoes
-		}
-		if !c.admit(m) {
-			continue
-		}
-
-		m.N = displayNick(m.N)
-		prev, isNew := c.ros.Seen(m.ID, m.N)
-		if m.T != proto.TypeLeave {
-			switch {
-			case isNew:
-				c.ui.System("→ " + m.N + " is here")
-			case prev != m.N:
-				c.ui.System(prev + " is now " + m.N)
-			}
-		}
-		if m.T == proto.TypeJoin {
-			// Answer a newcomer's join with one delayed ping so their roster
-			// (and /who) fills within ~½s instead of waiting for the next
-			// heartbeat. The jitter keeps a full room from replying at once.
-			c.pongSoon()
-		}
-
-		switch m.T {
-		case proto.TypeMsg:
-			body := proto.ClampRunes(proto.Sanitize(m.B), proto.MaxBodyRunes)
-			c.ui.Chat(m.ID, m.N, body, proto.Mentions(body, c.currentNick()), c.attend())
-		case proto.TypeMe:
-			body := proto.ClampRunes(proto.Sanitize(m.B), proto.MaxBodyRunes)
-			c.ui.Action(m.ID, m.N, body, proto.Mentions(body, c.currentNick()), c.attend())
-		case proto.TypeLeave:
-			if nick, ok := c.ros.Leave(m.ID); ok {
-				c.ui.ForgetColor(m.ID) // free the color for the next joiner
-				c.ui.System("← " + nick + " left")
-			}
-		case proto.TypeJoin, proto.TypePing:
-			// presence already recorded above
-		}
+		c.receive(buf[:n])
 	}
 }
 
-func (c *Client) pongSoon() {
-	delay := time.Duration(100+rand.IntN(300)) * time.Millisecond
+// receive handles one frame off the wire. Whoever holds the room key can put
+// anything in it, so nothing in it is trusted, not even who it says it is from.
+func (c *Client) receive(frame []byte) {
+	if len(frame) > proto.MaxFrameBytes {
+		return
+	}
+	plaintext, err := crypto.Open(c.aead, frame)
+	if err != nil {
+		if debugOn {
+			fmt.Fprintf(os.Stderr, "[dbg] decrypt failed (not our key?)\n")
+		}
+		return // not our room / not decryptable
+	}
+	var m proto.Msg
+	if json.Unmarshal(plaintext, &m) != nil || m.ID == "" || len(m.ID) > proto.MaxIDBytes {
+		return
+	}
+	id := proto.IDOf(frame)
+	if m.ID == c.id && c.sent.Has(id) {
+		return // our own, looped back
+	}
+	if !c.admit(m, id) {
+		return
+	}
+	m.N = displayNick(m.N)
+	if m.ID == c.id {
+		c.showForged(m)
+		return
+	}
+
+	if m.T == proto.TypeLeave {
+		// Silent for someone we never saw arrive.
+		if nick, ok := c.ros.Leave(m.ID); ok {
+			c.ui.ForgetColor(m.ID) // free the color for the next joiner
+			c.ui.System("← " + nick + " left")
+		}
+		return
+	}
+	switch prev, isNew := c.ros.Seen(m.ID, m.N); {
+	case isNew:
+		c.ui.System("→ " + m.N + " is here")
+		c.warnSameName(m.N)
+	case prev != m.N:
+		c.ui.System(prev + " is now " + m.N)
+		c.warnSameName(m.N)
+	}
+	if now := time.Now(); c.ros.Full() && now.Sub(c.crowdNoted) > warnEvery {
+		c.crowdNoted = now
+		c.ui.System("careful: this room is too crowded to keep track of. Newcomers aren't announced, or checked for names already in use")
+	}
+	if m.T == proto.TypeJoin {
+		c.answerSoon()
+	}
+	c.show(m)
+}
+
+// show prints a chat line or action; other messages are only about presence.
+func (c *Client) show(m proto.Msg) {
+	body := proto.ClampRunes(proto.Sanitize(m.B), proto.MaxBodyRunes)
+	mention := proto.Mentions(body, c.currentNick())
+	// Say so when a message took long to arrive. It may have been held back by
+	// a bad connection, or by someone who wants it to be read in a new light.
+	if age := time.Since(time.UnixMilli(m.TS)); c.timed && m.TS != 0 && age > lateAfter {
+		body += " (sent " + formatDur(age) + " ago)"
+	}
+	switch m.T {
+	case proto.TypeMsg:
+		c.ui.Chat(m.ID, m.N, body, mention, c.attend())
+	case proto.TypeMe:
+		c.ui.Action(m.ID, m.N, body, mention, c.attend())
+	}
+}
+
+const (
+	lateAfter = time.Minute // well above the difference between most clocks
+	answerGap = 2 * time.Second
+	warnEvery = time.Minute
+)
+
+// showForged deals with a message that claims to be from us and isn't. Everyone
+// else saw it under our name, so we should too.
+func (c *Client) showForged(m proto.Msg) {
+	c.show(m)
+	if now := time.Now(); now.Sub(c.forgedNoted) > warnEvery {
+		c.forgedNoted = now
+		c.ui.System("careful: someone else in this room is sending messages in your name. Tell the others, and move to a new room")
+	}
+	c.answerSoon() // if it said we left, show that we haven't
+}
+
+// answerSoon replies to a newcomer with one delayed ping, so their roster (and
+// /who) fills within ~½s instead of waiting for the next heartbeat. The jitter
+// keeps a full room from replying at once. One answer serves everyone who joined
+// before it goes out, and they keep a distance: otherwise a flood of joins would
+// use up everybody's sending allowance.
+func (c *Client) answerSoon() {
+	now := time.Now()
+	if c.answerAt.After(now) {
+		return
+	}
+	at := now.Add(time.Duration(100+rand.IntN(300)) * time.Millisecond)
+	if earliest := c.answerAt.Add(answerGap); at.Before(earliest) {
+		at = earliest
+	}
+	c.answerAt = at
 	go func() {
 		select {
 		case <-c.quit:
-		case <-time.After(delay):
+		case <-time.After(time.Until(at)):
 			c.send(proto.TypePing, "")
 		}
 	}()
@@ -681,7 +833,7 @@ func (c *Client) installSignals() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		<-ch
-		c.shutdown()
+		c.shutdown(false)
 		os.Exit(0)
 	}()
 }
@@ -689,12 +841,34 @@ func (c *Client) installSignals() {
 // shutdown broadcasts a best-effort goodbye and releases the terminal and the
 // socket. It is idempotent and safe to call from any goroutine; it does not
 // exit the process, so Run can return normally.
-func (c *Client) shutdown() {
+//
+// After a long paste into an internet room, some of it may still be waiting its
+// turn. finish says whether to send that first, as /quit does, or to drop it:
+// Ctrl-C and closing the window mean stop, perhaps because the paste was a
+// mistake.
+func (c *Client) shutdown(finish bool) {
 	c.done.Do(func() {
 		close(c.quit)
+		unsent := 0
+		if q, ok := c.tr.(interface{ Discard() int }); ok && !finish {
+			unsent = q.Discard()
+		}
 		c.send(proto.TypeLeave, "") // best-effort goodbye
 		time.Sleep(30 * time.Millisecond)
 		c.ui.Restore()
+		if unsent > 0 {
+			fmt.Fprintf(os.Stderr, "%d lines were not sent\n", unsent)
+		}
+		// From here on Ctrl-C quits at once: the terminal is back to normal.
+		signal.Reset(syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		if q, ok := c.tr.(interface{ Pending() int }); ok {
+			note := time.AfterFunc(time.Second, func() {
+				if n := q.Pending(); n > 0 {
+					fmt.Fprintf(os.Stderr, "still sending %d lines, Ctrl-C to stop\n", n)
+				}
+			})
+			defer note.Stop()
+		}
 		_ = c.tr.Close()
 		fmt.Fprintln(os.Stderr) // land the shell prompt on a fresh line
 	})
@@ -718,15 +892,28 @@ func (s style) dim(t string) string    { return s.wrap("2", t) }
 func (s style) green(t string) string  { return s.wrap("32", t) }
 func (s style) yellow(t string) string { return s.wrap("33", t) }
 
+// minPassphrase is the length below which a passphrase gets a warning. Anyone on
+// the Wi-Fi can record a room and then try passphrases against the recording for
+// as long as they like, which finds short or common ones quickly.
+const (
+	minPassphrase  = 14
+	weakPassphrase = "that passphrase is short enough to guess from recorded traffic. Four or more random words are much safer"
+)
+
 // banner prints the welcome header. Unlike chat traffic it skips the
 // timestamp/name columns: a boxed, labeled layout reads as a designed start
 // screen rather than stray log lines. In stealth mode it stays a deliberately
 // quiet one-liner instead.
-func (c *Client) banner(private bool) {
+func (c *Client) banner(passphrase string, keyVisible bool) {
+	private := passphrase != ""
+	weak := private && utf8.RuneCountInString(passphrase) < minPassphrase
 	if c.stealth {
 		c.ui.System(fmt.Sprintf("room %q as %q — type to chat, /quit to leave", c.room, c.currentNick()))
 		if !private {
 			c.ui.System(`open room — anyone on this Wi-Fi can read it (-k "secret" makes it private)`)
+		}
+		if weak {
+			c.ui.System(weakPassphrase)
 		}
 		if !c.multicast && !c.broadcast {
 			c.ui.System("warning: no multicast and -no-broadcast is set — you may not reach anyone")
@@ -736,7 +923,7 @@ func (c *Client) banner(private bool) {
 
 	s, rule, row := c.bannerParts()
 	c.ui.Plain("")
-	c.ui.Plain("  " + s.bold("lanchat "+c.version) + s.dim(" — ephemeral encrypted LAN chat"))
+	c.ui.Block("  ", s.bold("lanchat "+c.version)+s.dim(" — ephemeral encrypted LAN chat"))
 	c.ui.Plain("  " + rule)
 	if private {
 		row("room", fmt.Sprintf("%q · ", c.room)+s.green("PRIVATE")+" — encrypted; passphrase holders only")
@@ -747,6 +934,9 @@ func (c *Client) banner(private bool) {
 	row("send", "type a message and press Enter — the room sees it live")
 	row("keys", "/help · /quit · Tab = complete · Ctrl-B = instant hide")
 	row("saved", "nothing — messages exist only while the window is open")
+	if weak {
+		row("note", s.yellow(weakPassphrase))
+	}
 	if !c.multicast {
 		if c.broadcast {
 			row("note", s.yellow("couldn't join multicast — using broadcast fallback"))
@@ -756,7 +946,9 @@ func (c *Client) banner(private bool) {
 	}
 	c.ui.Plain("  " + rule)
 	if !private {
-		c.ui.Plain(s.dim(`  tip: add -k "secret" to go private — share room + passphrase`))
+		c.ui.Block("  ", s.dim(`tip: add -ask to go private — then share the room name and passphrase`))
+	} else if keyVisible {
+		c.ui.Block("  ", s.dim("tip: -k leaves the passphrase in your shell history; -ask doesn't"))
 	}
 	c.ui.Plain(s.dim("  waiting for messages…"))
 	c.ui.Plain("")
@@ -769,13 +961,13 @@ func (c *Client) bannerParts() (s style, rule string, row func(label, text strin
 	width := min(max(c.ui.Width()-2, 24), 64)
 	rule = s.dim(strings.Repeat("─", width))
 	row = func(label, text string) {
-		c.ui.Plain("  " + s.dim(fmt.Sprintf("%-5s", label)) + "  " + text)
+		c.ui.Block("  "+s.dim(fmt.Sprintf("%-5s", label))+"  ", text)
 	}
 	return s, rule, row
 }
 
 // internetBanner is the start screen for a room behind a relay.
-func (c *Client) internetBanner(showInvite bool) {
+func (c *Client) internetBanner(showInvite, linkVisible bool) {
 	if c.stealth {
 		c.ui.System(fmt.Sprintf("internet room as %q — type to chat, /invite for the link, /quit to leave", c.currentNick()))
 		if showInvite {
@@ -786,20 +978,22 @@ func (c *Client) internetBanner(showInvite bool) {
 
 	s, rule, row := c.bannerParts()
 	c.ui.Plain("")
-	c.ui.Plain("  " + s.bold("lanchat "+c.version) + s.dim(" — ephemeral encrypted internet chat"))
+	c.ui.Block("  ", s.bold("lanchat "+c.version)+s.dim(" — ephemeral encrypted internet chat"))
 	c.ui.Plain("  " + rule)
 	row("room", s.green("PRIVATE")+" — encrypted; only people with the link")
 	row("relay", c.invite.Host()+s.dim(" · can't read messages"))
 	row("you", fmt.Sprintf("%q · rename with /nick <name>", c.currentNick()))
 	row("send", "type a message and press Enter — the room sees it live")
-	row("keys", "/help · /invite · /quit · Ctrl-B = instant hide")
+	row("keys", "/help · /invite · /quit · Tab = complete · Ctrl-B = hide")
 	row("saved", "nothing — messages exist only while the window is open")
 	c.ui.Plain("  " + rule)
 	if showInvite {
-		c.ui.Plain(s.dim("  send this to the people you want here:"))
+		c.ui.Block("  ", s.dim("send this to the people you want here:"))
 		c.ui.Plain("")
 		c.printInvite()
 		c.ui.Plain("")
+	} else if linkVisible {
+		c.ui.Block("  ", s.dim("tip: the link is now in your shell history. To avoid that, run lanchat join by itself and paste the link when it asks"))
 	}
 	c.ui.Plain(s.dim("  waiting for messages…"))
 	c.ui.Plain("")
@@ -861,7 +1055,7 @@ func (c *Client) updateNotice() {
 	default:
 	}
 
-	s := style(c.ui.Interactive())
-	c.ui.System(s.yellow("lanchat "+latest+" is out") + s.dim(" — you're on "+c.version))
-	c.ui.System(s.dim("update: " + update.Command()))
+	// The command goes flush left and unwrapped, so it can be copied in one go.
+	c.ui.System("lanchat " + latest + " is out (you have " + c.version + "). To update, quit and run:")
+	c.ui.Plain(update.Command())
 }
