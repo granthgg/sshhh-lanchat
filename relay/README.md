@@ -60,7 +60,7 @@ its own and has request logging switched off in `wrangler.jsonc`.
 | People in one room | 50 | `MAX_PEERS` in `src/index.js` |
 | Frame size | 2048 bytes | `MAX_FRAME` |
 | Messages per person | 10 a second, after a burst of 100 | `RATE`, `BURST` |
-| New connections per IP address | 100 a minute | `wrangler.jsonc` |
+| New connections per IP address (IPv6: per /64) | 60 a minute | `wrangler.jsonc` |
 
 lanchat paces itself to half the message limit, so people never hit it.
 
@@ -71,8 +71,15 @@ people chatting for 8 hours send about 9,600 "I'm here" pings plus whatever they
 type. An idle room with one person in it sends nothing.
 
 **It's open to anyone who knows the address.** They can't read or find your
-rooms, but they could use up your daily allowance. If that happens, change
-`name` in `wrangler.jsonc` and deploy again to move to a new address.
+rooms, but they could use up your daily allowance, and nothing in the relay's own
+code can prevent that: even a refused request counts. If it happens, put the relay
+on a [custom domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+and add a rate limiting rule there, which Cloudflare applies before the relay runs.
+
+**Protect the Cloudflare account.** The relay can't read messages, but it does serve
+the page people see when they open an invite link in a browser, and that page can
+see the link's key. Whoever controls the account controls the page. Turn on
+two-factor sign-in. Joining from lanchat itself never loads the page.
 
 ## Develop
 

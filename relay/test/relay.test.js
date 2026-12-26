@@ -1,11 +1,13 @@
 // Runs the real relay in Cloudflare's local runtime and talks to it over real
 // WebSockets. Run with `npm test`.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { unstable_startWorker } from "wrangler";
+
+import { network } from "../src/network.js";
 
 // Kept in step with src/index.js: Workers may only export handlers, not constants.
 const MAX_PEERS = 50;
@@ -27,11 +29,16 @@ after(() => worker?.dispose());
 
 const newRoom = () => randomBytes(32).toString("base64url");
 
+// The connection limit counts by address, and the local runtime remembers it
+// from one run to the next, so each test (and each run) visits from its own.
+// This only works locally: Cloudflare replaces the header with the real address.
+const visitor = () => `198.18.${randomInt(256)}.${randomInt(256)}`;
+
 /** Joins a room and collects everything that arrives. */
-async function join(room) {
+async function join(room, from = visitor()) {
   const url = new URL(`/v1/room/${room}`, base);
   url.protocol = "ws:";
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(url, { headers: { "CF-Connecting-IP": from } });
   ws.binaryType = "arraybuffer";
   const peer = { ws, got: [], closed: null };
   ws.addEventListener("message", (e) => peer.got.push(Buffer.from(e.data)));
@@ -106,12 +113,13 @@ test("text, oversized and too-fast senders are disconnected; the room carries on
 });
 
 test("a full room refuses new people, and frees the place when someone leaves", async () => {
+  const office = visitor(); // the connection limit must have room for all of them
   const room = newRoom();
-  const peers = await Promise.all(Array.from({ length: MAX_PEERS }, () => join(room)));
-  await assert.rejects(join(room), /refused/);
+  const peers = await Promise.all(Array.from({ length: MAX_PEERS }, () => join(room, office)));
+  await assert.rejects(join(room, office), /refused/);
   peers[0].ws.close();
   await until("the first peer to leave", () => peers[0].closed);
-  peers[0] = await join(room);
+  peers[0] = await join(room, office);
   for (const p of peers) p.ws.close();
 });
 
@@ -144,9 +152,20 @@ test("the landing page cannot send the secret anywhere", async () => {
 
 // Last, because it uses up this address's allowance for the minute.
 test("one address cannot open connections without limit", async () => {
-  const opened = [];
+  const [opened, one] = [[], visitor()];
   await assert.rejects(async () => {
-    for (let i = 0; i < 110; i++) opened.push(await join(newRoom()));
+    for (let i = 0; i < 110; i++) opened.push(await join(newRoom(), one));
   }, /refused/);
+  assert.ok(opened.length >= MAX_PEERS, `only ${opened.length} connections were let in`);
+  opened.push(await join(newRoom())); // others are not affected
   for (const p of opened) p.ws.close();
+});
+
+test("IPv6 connections are counted by network, not by address", () => {
+  assert.equal(network("203.0.113.7"), "203.0.113.7");
+  assert.equal(network("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2");
+  assert.equal(network("2001:0db8:1:2::9"), "2001:db8:1:2");
+  assert.equal(network("2001:db8::1"), "2001:db8:0:0");
+  assert.equal(network("::1"), "0:0:0:0");
+  assert.notEqual(network("2001:db8:1:3::9"), network("2001:db8:1:2::9"));
 });

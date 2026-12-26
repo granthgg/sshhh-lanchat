@@ -6,6 +6,7 @@
 // exists only while somebody is connected to it.
 import { DurableObject } from "cloudflare:workers";
 
+import { network } from "./network.js";
 import { landingPage } from "./page.js";
 
 /** People allowed in one room at once. */
@@ -48,8 +49,8 @@ async function joinRoom(request, env, roomID) {
   if (request.headers.has("Origin")) {
     return text("browser connections are not supported", 403);
   }
-  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  const { success } = await env.JOIN_LIMIT.limit({ key: ip });
+  const key = network(request.headers.get("CF-Connecting-IP") ?? "unknown");
+  const { success } = await env.JOIN_LIMIT.limit({ key });
   if (!success) return text("too many connection attempts, try again in a minute", 429);
 
   return env.ROOMS.getByName(roomID).fetch(request);

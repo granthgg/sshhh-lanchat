@@ -17,9 +17,11 @@
   // The free plan requires the SQLite class type. The relay never stores anything.
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
 
-  // New connections allowed per IP address per minute. People in one office
-  // often share an address, so this is well above what one person needs.
+  // New connections allowed per IP address (IPv6: per /64 network) per minute.
+  // People in one office often share an address, so this leaves room for all of
+  // them at once. It slows an
+  // abuser down but can't protect the daily allowance (see README.md).
   "ratelimits": [
-    { "name": "JOIN_LIMIT", "namespace_id": "48710", "simple": { "limit": 100, "period": 60 } }
+    { "name": "JOIN_LIMIT", "namespace_id": "48710", "simple": { "limit": 60, "period": 60 } }
   ]
 }
