@@ -17,7 +17,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $ScriptDir
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-    Write-Host "Go is not installed. Get it from https://go.dev/dl/ (need 1.25+), then re-run." -ForegroundColor Red
+    Write-Host "Go is not installed. Get it from https://go.dev/dl/ (need 1.21+), then re-run." -ForegroundColor Red
     exit 1
 }
 Write-Host "==> using $(go env GOVERSION)"

@@ -13,7 +13,7 @@
 # way; the checksum verification is what establishes it is the exact file CI
 # built from the tagged source.
 #
-# Pin a version:   $env:LANCHAT_VERSION = 'v2.2.0'; irm ... | iex
+# Pin a version:   $env:LANCHAT_VERSION = 'v2.7.0'; irm ... | iex
 #
 # NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads .ps1 files as
 # ANSI, so non-ASCII characters corrupt the script.
@@ -56,25 +56,23 @@ Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $exe
 
 # --- 3. verify against the release's checksums.txt ------------------------------
 $sums = Join-Path $tmp "checksums.txt"
-$haveSums = $true
+# Without the checksums there is nothing to verify against, so stop: installing
+# anyway would let anyone able to block that one request skip the check.
 try {
     Invoke-WebRequest -UseBasicParsing -Uri "$base/checksums.txt" -OutFile $sums
 } catch {
-    $haveSums = $false
+    Remove-Item -Recurse -Force $tmp
+    throw "could not download checksums.txt to verify the file - nothing was installed, try again"
 }
-if ($haveSums) {
-    $line = Get-Content $sums | Where-Object { $_ -match ("\s" + [regex]::Escape($asset) + "$") } | Select-Object -First 1
-    if (-not $line) { throw "checksums.txt has no entry for $asset" }
-    $want = ($line -split "\s+")[0].ToLower()
-    $got = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()
-    if ($got -ne $want) {
-        Remove-Item -Recurse -Force $tmp
-        throw "checksum verification FAILED (expected $want, got $got) - refusing to install"
-    }
-    Write-Host "==> checksum verified"
-} else {
-    Write-Host "==> note: this release has no checksums.txt (pre-2.2.0); skipping verification"
+$line = Get-Content $sums | Where-Object { $_ -match ("\s" + [regex]::Escape($asset) + "$") } | Select-Object -First 1
+if (-not $line) { throw "checksums.txt has no entry for $asset" }
+$want = ($line -split "\s+")[0].ToLower()
+$got = (Get-FileHash -Algorithm SHA256 -Path $exe).Hash.ToLower()
+if ($got -ne $want) {
+    Remove-Item -Recurse -Force $tmp
+    throw "checksum verification FAILED (expected $want, got $got) - refusing to install"
 }
+Write-Host "==> checksum verified"
 
 # The file is verified; removing the mark-of-the-web is now the honest thing
 # to do - you explicitly asked to install it.

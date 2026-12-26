@@ -25,7 +25,7 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 on_path() { case ":${PATH}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac; }
 
 # --- 1. build --------------------------------------------------------------
-command -v go >/dev/null 2>&1 || die "Go is not installed (need 1.25+): https://go.dev/dl/"
+command -v go >/dev/null 2>&1 || die "Go is not installed (need 1.21+): https://go.dev/dl/"
 say "==> using $(go env GOVERSION)"
 say "==> building $BINARY ..."
 ( cd "$ROOT" && go build -ldflags "-s -w" -o "$BINARY" "$PKG" ) || die "build failed"

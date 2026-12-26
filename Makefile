@@ -15,12 +15,17 @@ DIST    := dist
 VERSION := $(shell awk -F'"' '/const version/{print $$2}' cmd/lanchat/main.go 2>/dev/null)
 LDFLAGS := -s -w
 
+# No C code, and no local paths in the result, so that anyone can rebuild a
+# release from its tag with the same Go version and get the same bytes.
+export CGO_ENABLED := 0
+GOBUILD := go build -trimpath -ldflags "$(LDFLAGS)"
+
 .PHONY: all build install test vet fmt cross run clean
 
 all: build
 
 build:
-	go build -ldflags "$(LDFLAGS)" -o $(BINARY) $(PKG)
+	$(GOBUILD) -o $(BINARY) $(PKG)
 
 # Delegates to scripts/install.sh, which picks a directory already on your PATH
 # (so `lanchat` runs from anywhere with no setup) or configures your PATH for you.
@@ -39,12 +44,12 @@ fmt:
 # Cross-compile static single-file binaries for every common desktop target.
 cross:
 	@mkdir -p $(DIST)
-	GOOS=darwin  GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-macos-arm64 $(PKG)
-	GOOS=darwin  GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-macos-amd64 $(PKG)
-	GOOS=linux   GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-linux-amd64 $(PKG)
-	GOOS=linux   GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-linux-arm64 $(PKG)
-	GOOS=windows GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-windows-amd64.exe $(PKG)
-	GOOS=windows GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(DIST)/lanchat-windows-arm64.exe $(PKG)
+	GOOS=darwin  GOARCH=arm64 $(GOBUILD) -o $(DIST)/lanchat-macos-arm64 $(PKG)
+	GOOS=darwin  GOARCH=amd64 $(GOBUILD) -o $(DIST)/lanchat-macos-amd64 $(PKG)
+	GOOS=linux   GOARCH=amd64 $(GOBUILD) -o $(DIST)/lanchat-linux-amd64 $(PKG)
+	GOOS=linux   GOARCH=arm64 $(GOBUILD) -o $(DIST)/lanchat-linux-arm64 $(PKG)
+	GOOS=windows GOARCH=amd64 $(GOBUILD) -o $(DIST)/lanchat-windows-amd64.exe $(PKG)
+	GOOS=windows GOARCH=arm64 $(GOBUILD) -o $(DIST)/lanchat-windows-arm64.exe $(PKG)
 	@echo "built $(VERSION) into $(DIST)/:" && ls -1 $(DIST)
 
 run: build

@@ -13,7 +13,7 @@
 # published checksums (done automatically here), or read the source and build
 # it yourself.
 #
-#   LANCHAT_VERSION=v2.2.0 sh get.sh    # pin a release (default: latest)
+#   LANCHAT_VERSION=v2.7.0 sh get.sh    # pin a release (default: latest)
 
 set -eu
 
@@ -23,6 +23,8 @@ VERSION="${LANCHAT_VERSION:-latest}"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+# HTTPS only, including after redirects.
+fetch() { curl --proto '=https' --tlsv1.2 -fsSL -o "$1" "$2"; }
 on_path() { case ":${PATH}:" in *":$1:"*) return 0 ;; *) return 1 ;; esac; }
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
@@ -51,25 +53,25 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
 say "==> downloading $ASSET ($VERSION) ..."
-curl -fsSL -o "$TMP/$ASSET" "$BASE/$ASSET" ||
+fetch "$TMP/$ASSET" "$BASE/$ASSET" ||
 	die "download failed — check https://github.com/$REPO/releases"
 
-if curl -fsSL -o "$TMP/checksums.txt" "$BASE/checksums.txt" 2>/dev/null; then
-	want="$(grep " $ASSET\$" "$TMP/checksums.txt" | awk '{print $1}' | head -n1)"
-	[ -n "$want" ] || die "checksums.txt has no entry for $ASSET"
-	if command -v sha256sum >/dev/null 2>&1; then
-		got="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
-	elif command -v shasum >/dev/null 2>&1; then
-		got="$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')"
-	else
-		die "need sha256sum or shasum to verify the download"
-	fi
-	[ "$got" = "$want" ] ||
-		die "checksum verification FAILED (expected $want, got $got) — refusing to install"
-	say "==> checksum verified"
+# Without the checksums there is nothing to verify against, so stop: installing
+# anyway would let anyone able to block that one request skip the check.
+fetch "$TMP/checksums.txt" "$BASE/checksums.txt" ||
+	die "could not download checksums.txt to verify the file — nothing was installed, try again"
+want="$(grep " $ASSET\$" "$TMP/checksums.txt" | awk '{print $1}' | head -n1)"
+[ -n "$want" ] || die "checksums.txt has no entry for $ASSET"
+if command -v sha256sum >/dev/null 2>&1; then
+	got="$(sha256sum "$TMP/$ASSET" | awk '{print $1}')"
+elif command -v shasum >/dev/null 2>&1; then
+	got="$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')"
 else
-	say "==> note: this release has no checksums.txt (pre-2.2.0); skipping verification"
+	die "need sha256sum or shasum to verify the download"
 fi
+[ "$got" = "$want" ] ||
+	die "checksum verification FAILED (expected $want, got $got) — refusing to install"
+say "==> checksum verified"
 
 chmod 0755 "$TMP/$ASSET"
 # Belt and braces: curl downloads carry no quarantine attribute, but clear it

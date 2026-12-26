@@ -10,8 +10,41 @@ git push origin v2.7.0
 ```
 
 The [release workflow](../.github/workflows/release.yml) cross-compiles all six
-desktop targets, writes `checksums.txt` (SHA-256 of every asset), and publishes
-a GitHub Release whose notes lead with the one-command installers.
+desktop targets with the newest Go, writes `checksums.txt` (SHA-256 of every
+asset), and publishes a GitHub Release whose notes lead with the one-command
+installers.
+
+It publishes nothing if a test fails or `govulncheck` finds a known vulnerability
+that lanchat's code can reach. CI runs the same check on every push and once a
+week, because flaws are found in code that hasn't changed. The usual fix is to
+update Go or the library it names:
+
+```sh
+go get -u ./... && go mod tidy
+```
+
+The build and the publishing are separate jobs, so that no test, dependency or
+build script ever runs with permission to publish. Each file also gets a signed
+[attestation](https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds)
+saying which commit and workflow built it. Anyone can check it:
+
+```sh
+gh attestation verify lanchat-macos-arm64 --repo granthgg/sshhh-lanchat
+```
+
+Actions are pinned to exact commits. To update one, replace both the commit and
+the version in the comment beside it.
+
+## Protecting the repository
+
+Everything above trusts the GitHub account: whoever can push to `main` decides
+what the installers run. These settings on GitHub are worth having:
+
+- **Two-factor sign-in** on every account that can push.
+- **A ruleset for `main`** (Settings → Rules) that blocks force pushes and deletion.
+- **A ruleset for `v*` tags** that blocks changing or deleting them.
+- **Private vulnerability reporting** (Settings → Advanced Security), so that
+  someone who finds a hole can tell you without telling everyone.
 
 ## How installs stay warning-free today
 
@@ -25,12 +58,13 @@ The web installers ([get.ps1](../scripts/get.ps1), [get.sh](../scripts/get.sh))
 therefore:
 
 1. download with `Invoke-WebRequest` / `curl` instead of a browser,
-2. **verify the SHA-256 against the release's `checksums.txt`** — this is the
-   integrity guarantee a signature would otherwise give,
+2. **verify the SHA-256 against the release's `checksums.txt`**, and install
+   nothing if either is missing or they differ. This catches a damaged or swapped
+   file, though not a release that was itself replaced; the attestation does that,
 3. clear any download mark (`Unblock-File` — the same thing Scoop does), and
 4. install onto the user's PATH.
 
-Result: no popup, and stronger integrity assurance than a click-through.
+Result: no popup, and more assurance than a click-through.
 
 ## Removing the warnings permanently (the real fix)
 
